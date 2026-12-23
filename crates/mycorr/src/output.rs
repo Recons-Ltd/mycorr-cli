@@ -30,7 +30,7 @@ pub fn emit<T: Serialize>(json: bool, value: &T, human: impl FnOnce(&T) -> Strin
     let written = if json {
         serde_json::to_string(value).map_err(io::Error::from)
     } else {
-        Ok(human(value))
+        Ok(printable(&human(value)))
     }
     .and_then(|text| writeln!(io::stdout().lock(), "{text}"));
 
@@ -69,7 +69,45 @@ pub fn fail(json: bool, err: &ApiError, server_version: Option<&str>) -> ExitCod
         let hint = err.hint.as_ref().map(|h| format!("\nhint: {h}"));
         format!("error: {}{}", err.message, hint.unwrap_or_default())
     };
-    // Nowhere is left to report a stderr that cannot be written.
-    let _ = writeln!(io::stderr().lock(), "{text}");
+    print_stderr(&text);
     ExitCode::from(err.class.exit_code())
+}
+
+/// Tells the person something on stderr, apart from the result.
+pub fn notice(json: bool, text: &str) {
+    #[derive(Serialize)]
+    struct NoticeLine<'a> {
+        notice: &'a str,
+    }
+    if json {
+        let line = serde_json::to_string(&NoticeLine { notice: text });
+        print_stderr(&line.expect("a string always serializes"));
+    } else {
+        print_stderr(text);
+    }
+}
+
+fn print_stderr(text: &str) {
+    // Nowhere is left to report a stderr that cannot be written.
+    let _ = writeln!(io::stderr().lock(), "{}", printable(text));
+}
+
+/// Drops control characters, so text from a server cannot drive the terminal.
+fn printable(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_text_cannot_drive_the_terminal() {
+        assert_eq!(
+            printable("a\u{1b}[2Jb\r\u{9b}c\u{7}\n\td é"),
+            "a[2Jbc\n\td é"
+        );
+    }
 }
