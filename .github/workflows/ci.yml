@@ -14,6 +14,7 @@ concurrency:
 
 jobs:
   check:
+    name: Check
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -35,15 +36,18 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
-          tool: cargo-deny,cargo-machete,typos
+          tool: cargo-deny,cargo-machete,typos,zizmor
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: cargo deny check
       - run: cargo machete
       - run: typos
+      - name: Audit the workflows
+        run: zizmor --offline --persona pedantic .github/workflows
 
   test:
+    name: Test on ${{ matrix.os }}
     if: github.event_name == 'push'
     strategy:
       fail-fast: false
