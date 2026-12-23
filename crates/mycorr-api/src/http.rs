@@ -111,16 +111,6 @@ impl Client {
         self.send(|| self.post(&url).send_form(form.iter().copied()))
     }
 
-    /// The status of a plain GET, for an address that answers with a page.
-    ///
-    /// # Errors
-    /// When the server cannot be reached.
-    pub fn status(&self, url: &str) -> Result<u16, ApiError> {
-        let url = self.url(url)?;
-        self.answer(|| self.agent.get(url.as_str()).call())
-            .map(|(status, _)| status)
-    }
-
     /// The host as `https://name`, with no path.
     #[must_use]
     pub fn origin(&self) -> String {

@@ -1,15 +1,15 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::thread;
 use std::time::Duration;
 
 use mycorr_api::error::{ApiError, ErrorClass};
 use mycorr_api::http::Client;
 use mycorr_api::loopback::Listener;
-use mycorr_api::oauth::{self, Authorize, Endpoints};
-use mycorr_api::store::{self, Profile, ProfileStore, Secret};
+use mycorr_api::oauth::{self, Authorize, Tokens};
+use mycorr_api::store::{self, Profile, ProfileStore, Released, Secret};
 use mycorr_api::whoami::{self, WhoAmI};
 use serde::Serialize;
-use url::Url;
 
 use crate::cli::{Auth, Login};
 use crate::output::{self, CLI_VERSION};
@@ -83,19 +83,18 @@ impl Session {
         let listener = Listener::bind()?;
         let (pkce, state) = (oauth::pkce()?, oauth::random_token()?);
         let redirect_uri = listener.redirect_uri().to_owned();
-        let (client_id, url) = registered(&store, client, &endpoints, |client_id| {
-            oauth::authorize_url(
-                &endpoints,
-                &Authorize {
-                    client_id,
-                    redirect_uri: &redirect_uri,
-                    state: &state,
-                    challenge: &pkce.challenge,
-                    write: args.write,
-                    org: args.org.as_deref(),
-                },
-            )
-        })?;
+        let client_id = oauth::register(client, &endpoints)?;
+        let url = oauth::authorize_url(
+            &endpoints,
+            &Authorize {
+                client_id: &client_id,
+                redirect_uri: &redirect_uri,
+                state: &state,
+                challenge: &pkce.challenge,
+                write: args.write,
+                org: args.org.as_deref(),
+            },
+        )?;
 
         output::notice(json, &format!("To log in, open this address:\n{url}"));
         if !args.no_browser {
@@ -112,20 +111,62 @@ impl Session {
             &redirect_uri,
         )?;
         let secret = Secret::from(&tokens);
-        let who = whoami::fetch(self.connect(&args.host.host, Some(tokens.access_token))?)?;
-        let profile = profile(host, who);
-        let key = store.save(&profile, &secret)?;
+        let saved = self.identify(&host, &tokens).and_then(|who| {
+            let profile = profile(host.clone(), client_id.clone(), who);
+            store.save(&profile, &secret).map(|old| (profile, old))
+        });
+        let (profile, replaced) = match saved {
+            Ok(saved) => saved,
+            Err(e) => {
+                // Nobody would hold these tokens. The first failure is the one to report.
+                let _ = self.revoke(&host, &client_id, &secret);
+                return Err(e);
+            }
+        };
+        if let Some(Released {
+            profile: old,
+            secret: Some(secret),
+        }) = replaced
+        {
+            // The new login works either way, and the old one runs out by itself.
+            let _ = self.revoke(&old.host, &old.client_id, &secret);
+        }
         if env_token().is_some() {
             output::notice(
                 json,
                 "MYCORR_TOKEN is set, so commands use it and not this login.",
             );
         }
+        let key = profile.key();
         let is_default = store.default_key()?.as_ref() == Some(&key);
         let view = view(Some(key), profile, is_default);
         Ok(output::emit(json, &view, |v| {
             format!("Logged in to {}", describe(v))
         }))
+    }
+
+    /// Who the new tokens are, trying again through a short outage.
+    fn identify(&mut self, host: &str, tokens: &Tokens) -> Result<WhoAmI, ApiError> {
+        let client = self.connect(host, Some(tokens.access_token.clone()))?;
+        for wait in [1, 2] {
+            match whoami::fetch(client) {
+                Err(e) if e.class == ErrorClass::Retry => {
+                    thread::sleep(Duration::from_secs(wait));
+                }
+                done => return done,
+            }
+        }
+        whoami::fetch(client)
+    }
+
+    /// Ends a login on the server.
+    fn revoke(&mut self, host: &str, client_id: &str, secret: &Secret) -> Result<(), ApiError> {
+        let client = self.connect(host, None)?;
+        let endpoints = oauth::discover(client)?;
+        // Each is its own grant on the server; ending one leaves the other.
+        let refresh = oauth::revoke(client, &endpoints, client_id, &secret.refresh_token);
+        oauth::revoke(client, &endpoints, client_id, &secret.access_token)?;
+        refresh
     }
 
     fn status(&mut self, host: &str) -> Result<ExitCode, ApiError> {
@@ -139,7 +180,11 @@ impl Session {
                 },
                 _ => e,
             })?;
-            vec![view(None, profile(client.origin(), who), true)]
+            vec![view(
+                None,
+                profile(client.origin(), String::new(), who),
+                true,
+            )]
         } else {
             let store = open_store()?;
             let default = store.default_key()?;
@@ -177,68 +222,32 @@ impl Session {
         let json = self.json;
         let store = open_store()?;
         let key = store::resolve(&store, org, None)?;
-        let profile = store.get(&key)?.ok_or_else(gone)?;
-        let secret = store.secret(&key)?;
-        let client_id = store.client_id(&profile.host)?;
         // Forget it here first, so that a dead network cannot keep it alive.
-        store.remove(&key)?;
-        let revoked = match (secret, client_id) {
-            (Some(secret), Some(client_id)) => {
-                let result = self
-                    .connect(&profile.host, None)
-                    .and_then(|client| revoke(client, &client_id, &secret));
-                if let Err(e) = &result {
-                    output::notice(
-                        json,
-                        &format!(
-                            "This machine forgot the login, but the server was not told: {}. \
-                             You can end it in the app.",
-                            e.message
-                        ),
-                    );
-                }
-                result.is_ok()
-            }
+        let Released { profile, secret } = store.remove(&key)?.ok_or_else(gone)?;
+        let failure = match secret {
+            Some(secret) => self
+                .revoke(&profile.host, &profile.client_id, &secret)
+                .err()
+                .map(|e| e.message),
             // The server ended it already.
-            _ => true,
+            None if profile.expires_at.is_none() => None,
+            None => Some("its token was not found on this machine".into()),
         };
+        let revoked = failure.is_none();
+        if let Some(why) = failure {
+            output::notice(
+                json,
+                &format!(
+                    "This machine forgot the login, but the server was not told: {why}. \
+                     It ends there by itself after 30 days without use."
+                ),
+            );
+        }
         Ok(output::emit(json, &LoggedOut { key, revoked }, |_| {
             let name = profile.org_name.as_deref().unwrap_or(&profile.host);
             format!("Logged out of {name}")
         }))
     }
-}
-
-/// This install's client id and the address it asks at.
-///
-/// The server forgets an install after 90 days without use and then answers
-/// the browser with an error page, so a stored id is tried first.
-fn registered(
-    store: &ProfileStore,
-    client: &Client,
-    endpoints: &Endpoints,
-    ask: impl Fn(&str) -> Result<Url, ApiError>,
-) -> Result<(String, Url), ApiError> {
-    let host = client.origin();
-    if let Some(id) = store.client_id(&host)? {
-        let url = ask(&id)?;
-        // A known install is sent on to the login page.
-        if (300..400).contains(&client.status(url.as_str())?) {
-            return Ok((id, url));
-        }
-    }
-    let id = oauth::register(client, endpoints)?;
-    store.set_client_id(&host, Some(&id))?;
-    let url = ask(&id)?;
-    Ok((id, url))
-}
-
-fn revoke(client: &Client, client_id: &str, secret: &Secret) -> Result<(), ApiError> {
-    let endpoints = oauth::discover(client)?;
-    // Each is its own grant on the server; ending one leaves the other.
-    let refresh = oauth::revoke(client, &endpoints, client_id, &secret.refresh_token);
-    oauth::revoke(client, &endpoints, client_id, &secret.access_token)?;
-    refresh
 }
 
 fn open_store() -> Result<ProfileStore, ApiError> {
@@ -249,8 +258,10 @@ fn open_store() -> Result<ProfileStore, ApiError> {
         hint: Some("set MYCORR_CONFIG_DIR to a private directory".into()),
         class: ErrorClass::Other,
     })?;
+    let is_custom_dir = env("MYCORR_CONFIG_DIR").is_some();
     let use_file = env("MYCORR_CREDENTIALS").is_some_and(|v| v == "file");
-    ProfileStore::open(&dir, store::default_backend(&dir, use_file))
+    let secrets = store::default_backend(&dir, is_custom_dir, use_file);
+    ProfileStore::open(&dir, secrets)
 }
 
 fn config_dir() -> Option<PathBuf> {
@@ -272,10 +283,11 @@ fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
-fn profile(host: String, who: WhoAmI) -> Profile {
+fn profile(host: String, client_id: String, who: WhoAmI) -> Profile {
     let (org_id, org_name) = who.org.map(|o| (o.id, o.name)).unzip();
     Profile {
         host,
+        client_id,
         org_id,
         org_name,
         email: who.email,
