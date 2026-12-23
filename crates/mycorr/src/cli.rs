@@ -12,8 +12,13 @@ pub struct Cli {
     pub command: Command,
 }
 
+/// Each command ends its help with an `Examples:` block, one example a line.
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// List every command and its options, for scripts and agents.
+    #[command(after_help = "Examples:\n  mycorr commands --json")]
+    Commands,
     /// Print the version of this CLI.
+    #[command(after_help = "Examples:\n  mycorr version\n  mycorr version --json")]
     Version,
 }

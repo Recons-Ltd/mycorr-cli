@@ -86,3 +86,28 @@ fn a_result_that_cannot_be_written_exits_1() {
     let value: Value = serde_json::from_slice(&out.stderr).unwrap();
     assert_eq!(value["error"]["code"], "output_failed");
 }
+
+#[test]
+fn commands_json_lists_the_commands_with_schema_version_1() {
+    let out = mycorr(&["commands", "--json"]);
+    assert_eq!(out.status.code(), Some(0));
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["schema_version"], 1);
+    assert_eq!(value["cli_version"], VERSION);
+    assert_eq!(value["command"]["name"], "mycorr");
+    let names: Vec<_> = value["command"]["subcommands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["commands", "version"]);
+}
+
+#[test]
+fn commands_prints_one_line_per_command() {
+    let out = mycorr(&["commands"]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(text.lines().count(), 2, "{text}");
+    assert!(text.contains("mycorr version"), "{text}");
+}
