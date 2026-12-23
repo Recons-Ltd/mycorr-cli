@@ -1,6 +1,6 @@
 [package]
 name = "test-server"
-description = "A local HTTP server for the MyCorr CLI's tests"
+description = "A local HTTP server for the Mycorr CLI's tests"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

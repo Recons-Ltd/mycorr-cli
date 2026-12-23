@@ -1,6 +1,6 @@
 [package]
 name = "mycorr-api"
-description = "HTTP, sign-in and credentials for the MyCorr CLI"
+description = "HTTP, sign-in and credentials for the Mycorr CLI"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -91,7 +91,7 @@ pub fn pkce() -> Result<Pkce, ApiError> {
 }
 
 /// # Errors
-/// When the host cannot be reached or is not a MyCorr server.
+/// When the host cannot be reached or is not a Mycorr server.
 pub fn discover(client: &Client) -> Result<Endpoints, ApiError> {
     client.get_json("/.well-known/oauth-authorization-server")
 }
@@ -109,7 +109,7 @@ pub fn register(client: &Client, endpoints: &Endpoints) -> Result<String, ApiErr
         .post_json(
             &endpoints.registration_endpoint,
             &serde_json::json!({
-                "client_name": "MyCorr CLI",
+                "client_name": "Mycorr CLI",
                 "redirect_uris": [REGISTERED_REDIRECT],
                 "token_endpoint_auth_method": "none",
                 "grant_types": ["authorization_code", "refresh_token"],
@@ -368,7 +368,7 @@ mod tests {
         let (server, client, e) = against(201, r#"{"client_id":"cid"}"#);
         assert_eq!(register(&client, &e).unwrap(), "cid");
         let body: serde_json::Value = serde_json::from_str(&server.requests()[0].body).unwrap();
-        assert_eq!(body["client_name"], "MyCorr CLI");
+        assert_eq!(body["client_name"], "Mycorr CLI");
         assert_eq!(body["token_endpoint_auth_method"], "none");
         assert_eq!(
             body["redirect_uris"],
