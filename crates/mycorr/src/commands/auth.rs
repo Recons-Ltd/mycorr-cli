@@ -131,7 +131,14 @@ impl Session {
     fn status(&mut self, host: &str) -> Result<ExitCode, ApiError> {
         let logins = if let Some(token) = env_token() {
             let client = self.connect(host, Some(token))?;
-            let who = whoami::fetch(client)?;
+            let who = whoami::fetch(client).map_err(|e| match e.class {
+                ErrorClass::Auth => ApiError {
+                    message: "the server did not accept the token in MYCORR_TOKEN".into(),
+                    hint: Some("replace MYCORR_TOKEN, or unset it to use a saved login".into()),
+                    ..e
+                },
+                _ => e,
+            })?;
             vec![view(None, profile(client.origin(), who), true)]
         } else {
             let store = open_store()?;

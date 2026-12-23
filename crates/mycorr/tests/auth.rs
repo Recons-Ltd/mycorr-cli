@@ -1,4 +1,5 @@
 //! Drives the real binary against a local server. The test plays the browser.
+#![expect(clippy::unwrap_used, reason = "a panic is how a test helper fails")]
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -362,6 +363,20 @@ fn an_env_token_skips_profiles() {
         "Bearer from-env"
     );
     assert_eq!(std::fs::read_dir(s.dir.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn a_rejected_env_token_says_what_to_do() {
+    let s = Setup::new();
+    s.world.lock().unwrap().whoami = Some(Response::new(401, r#"{"error":"invalid_token"}"#));
+    let out = s
+        .command(&["auth", "status", "--json"])
+        .env("MYCORR_TOKEN", "old")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    let hint = error(&out)["hint"].as_str().unwrap_or_default().to_owned();
+    assert!(hint.contains("MYCORR_TOKEN"), "{hint}");
 }
 
 #[test]
