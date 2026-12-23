@@ -1,4 +1,4 @@
-//! HTTP to one MyCorr host, with every failure turned into an [`ApiError`].
+//! HTTP to one Mycorr host, with every failure turned into an [`ApiError`].
 
 use std::sync::{Mutex, PoisonError};
 use std::thread;
@@ -111,6 +111,22 @@ impl Client {
         self.send(|| self.post(&url).send_form(form.iter().copied()))
     }
 
+    /// The status of a plain GET, for an address that answers with a page.
+    ///
+    /// # Errors
+    /// When the server cannot be reached.
+    pub fn status(&self, url: &str) -> Result<u16, ApiError> {
+        let url = self.url(url)?;
+        self.answer(|| self.agent.get(url.as_str()).call())
+            .map(|(status, _)| status)
+    }
+
+    /// The host as `https://name`, with no path.
+    #[must_use]
+    pub fn origin(&self) -> String {
+        self.host.origin().ascii_serialization()
+    }
+
     /// What the server asked to tell the person, each message once.
     pub fn notices(&self) -> Vec<String> {
         lock(&self.notices).clone()
@@ -170,7 +186,7 @@ impl Client {
             status: Some(status),
             code: "unexpected_response".into(),
             message: format!("the server's answer could not be read: {e}"),
-            hint: Some("check that the host is a MyCorr server".into()),
+            hint: Some("check that the host is a Mycorr server".into()),
             class: ErrorClass::Other,
         })
     }

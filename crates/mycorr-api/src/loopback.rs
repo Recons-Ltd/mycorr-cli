@@ -116,7 +116,7 @@ fn serve(
         None => ("404 Not Found", "Nothing here."),
     };
     let page =
-        format!("<!doctype html><meta charset=utf-8><title>MyCorr CLI</title><p>{text}</p>\n");
+        format!("<!doctype html><meta charset=utf-8><title>Mycorr CLI</title><p>{text}</p>\n");
     // The login has its answer even when the browser is already gone.
     let _ = write!(
         stream,

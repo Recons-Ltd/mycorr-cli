@@ -15,6 +15,7 @@ fn main() -> ExitCode {
         Err(e) => return parse_failure(&e),
     };
     match cli.command {
+        Command::Auth(auth) => commands::auth::run(cli.json, auth),
         Command::Commands => commands::tree::run(cli.json),
         Command::Version => commands::version::run(cli.json),
     }
