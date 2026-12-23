@@ -218,7 +218,7 @@ pub fn classify(status: u16) -> ErrorClass {
 }
 
 /// `https`, or this machine.
-fn is_private(url: &Url) -> bool {
+pub(crate) fn is_private(url: &Url) -> bool {
     let is_local = match url.host() {
         Some(Host::Domain(d)) => d == "localhost",
         Some(Host::Ipv4(ip)) => ip.is_loopback(),
