@@ -1,0 +1,15 @@
+[package]
+name = "mycorr-api"
+description = "HTTP, sign-in and credentials for the MyCorr CLI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+
+[lints]
+workspace = true
