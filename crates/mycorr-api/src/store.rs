@@ -7,7 +7,8 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -22,6 +23,10 @@ const REFRESH_MARGIN_SECS: i64 = 60;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Profile {
     pub host: String,
+    /// The OAuth client this login belongs to. Each login has its own, because
+    /// the server ends a client's earlier logins at each new one.
+    #[serde(default)]
+    pub client_id: String,
     /// `None` for an account with no org.
     pub org_id: Option<String>,
     pub org_name: Option<String>,
@@ -54,6 +59,13 @@ impl fmt::Debug for Secret {
     }
 }
 
+/// A login the store let go of, for the caller to end on the server.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Released {
+    pub profile: Profile,
+    pub secret: Option<Secret>,
+}
+
 /// Where secrets are kept.
 pub trait SecretBackend: Send + Sync {
     /// # Errors
@@ -73,9 +85,6 @@ pub trait SecretBackend: Send + Sync {
 struct Profiles {
     #[serde(default)]
     default: Option<String>,
-    /// The OAuth client id of this install, by host.
-    #[serde(default)]
-    clients: BTreeMap<String, String>,
     #[serde(default)]
     profiles: BTreeMap<String, Profile>,
 }
@@ -125,6 +134,14 @@ impl JsonFile {
         file.flush()?;
         // A refresh token works once, so losing the new one ends the login.
         file.as_file().sync_all()?;
+        // Windows refuses while another process has the old file open.
+        for _ in 0..20 {
+            match file.persist(&self.path) {
+                Err(e) if e.error.kind() == io::ErrorKind::PermissionDenied => file = e.file,
+                done => return done.map(drop).map_err(Into::into),
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
         file.persist(&self.path)?;
         Ok(())
     }
@@ -161,15 +178,23 @@ impl SecretBackend for FileBackend {
 }
 
 /// The system keychain, or a private file where there is none or `use_file` asks.
+///
+/// `is_custom_dir` keeps the logins of a directory the person chose apart from
+/// the usual ones, which the keychain would otherwise mix up.
 #[must_use]
-pub fn default_backend(dir: &Path, use_file: bool) -> Box<dyn SecretBackend> {
+pub fn default_backend(dir: &Path, is_custom_dir: bool, use_file: bool) -> Box<dyn SecretBackend> {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     if !use_file {
         return Box::new(keychain::Keychain {
-            service: "mycorr-cli",
+            service: if is_custom_dir {
+                let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_owned());
+                format!("mycorr-cli {}", dir.display())
+            } else {
+                "mycorr-cli".into()
+            },
         });
     }
-    let _ = use_file;
+    let _ = (use_file, is_custom_dir);
     Box::new(FileBackend::new(dir))
 }
 
@@ -180,12 +205,12 @@ mod keychain {
     use super::{ApiError, ErrorClass, Secret, SecretBackend};
 
     pub struct Keychain {
-        pub service: &'static str,
+        pub service: String,
     }
 
     impl Keychain {
         fn entry(&self, key: &str) -> Result<Entry, ApiError> {
-            Entry::new(self.service, key).map_err(|e| failed(&e))
+            Entry::new(&self.service, key).map_err(|e| failed(&e))
         }
     }
 
@@ -240,35 +265,27 @@ impl ProfileStore {
         })
     }
 
-    /// # Errors
-    /// When the store cannot be read.
-    pub fn client_id(&self, host: &str) -> Result<Option<String>, ApiError> {
-        Ok(self.file.read::<Profiles>()?.clients.remove(host))
-    }
-
-    /// # Errors
-    /// When the store cannot be written.
-    pub fn set_client_id(&self, host: &str, client_id: Option<&str>) -> Result<(), ApiError> {
-        self.file.update(|p: &mut Profiles| {
-            match client_id {
-                Some(id) => p.clients.insert(host.to_owned(), id.to_owned()),
-                None => p.clients.remove(host),
-            };
-        })
-    }
-
-    /// Saves a login and returns its key. The first one becomes the default.
+    /// Saves a login under its key and returns the one it replaced, if any.
+    /// The first login becomes the default.
     ///
     /// # Errors
     /// When the login could not be saved.
-    pub fn save(&self, profile: &Profile, secret: &Secret) -> Result<String, ApiError> {
+    pub fn save(&self, profile: &Profile, secret: &Secret) -> Result<Option<Released>, ApiError> {
         let key = profile.key();
+        // A refresh in progress would otherwise overwrite or end this login.
+        let _lock = self.lock_refresh()?;
+        let old = self.get(&key)?;
+        // An unreadable old secret must not stop a new login.
+        let old_secret = self.secrets.get(&key).ok().flatten();
         self.secrets.set(&key, secret)?;
         self.file.update(|p: &mut Profiles| {
             p.default.get_or_insert_with(|| key.clone());
             p.profiles.insert(key.clone(), profile.clone());
         })?;
-        Ok(key)
+        Ok(old.map(|profile| Released {
+            profile,
+            secret: old_secret,
+        }))
     }
 
     /// # Errors
@@ -302,21 +319,29 @@ impl ProfileStore {
             .update(|p: &mut Profiles| p.default = Some(key.to_owned()))
     }
 
-    /// Forgets a login. A single remaining one becomes the default.
+    /// Forgets a login and returns it. A single remaining one becomes the default.
     ///
     /// # Errors
     /// When the secret may still be there, and then the profile is kept too.
-    pub fn remove(&self, key: &str) -> Result<(), ApiError> {
+    pub fn remove(&self, key: &str) -> Result<Option<Released>, ApiError> {
+        // A refresh in progress would otherwise write its new secret afterwards.
+        let _lock = self.lock_refresh()?;
+        let secret = self.secrets.get(key)?;
         self.secrets.delete(key)?;
         self.file.update(|p: &mut Profiles| {
-            p.profiles.remove(key);
+            let profile = p.profiles.remove(key)?;
             if p.default.as_deref() == Some(key) {
                 p.default = match p.profiles.len() {
                     1 => p.profiles.keys().next().cloned(),
                     _ => None,
                 };
             }
+            Some(Released { profile, secret })
         })
+    }
+
+    fn lock_refresh(&self) -> Result<File, ApiError> {
+        lock(&self.dir.join("refresh.lock"))
     }
 
     /// Ends a login the server no longer honours, but still lists it.
@@ -382,7 +407,8 @@ pub fn resolve(
 /// An access token with at least a minute left, refreshed first when needed.
 ///
 /// Commands run side by side share one refresh: the server accepts each
-/// refresh token once, so a second try would end the login.
+/// refresh token once, so a second try would end the login. `refresh` is given
+/// the login and its refresh token.
 ///
 /// # Errors
 /// When the login is over, or the refresh failed for now. Only the server
@@ -390,19 +416,20 @@ pub fn resolve(
 pub fn fresh_token(
     store: &ProfileStore,
     key: &str,
-    refresh: impl Fn(&str) -> Result<Tokens, ApiError>,
+    refresh: impl Fn(&Profile, &str) -> Result<Tokens, ApiError>,
 ) -> Result<String, ApiError> {
     if let Some(token) = usable(store, key)? {
         return Ok(token);
     }
-    let _lock = lock(&store.dir.join("refresh.lock"))?;
+    let _lock = store.lock_refresh()?;
     // Another command may have refreshed while this one waited.
     if let Some(token) = usable(store, key)? {
         return Ok(token);
     }
     let over = || signed_out("session_expired", "your login has expired");
+    let profile = store.get(key)?.ok_or_else(over)?;
     let secret = store.secret(key)?.ok_or_else(over)?;
-    match refresh(&secret.refresh_token) {
+    match refresh(&profile, &secret.refresh_token) {
         Ok(tokens) => {
             let expires_at = now().saturating_add(tokens.expires_in);
             // The secret first: a reader that sees the new expiry must find it.
@@ -410,15 +437,8 @@ pub fn fresh_token(
             store.set_expiry(key, Some(expires_at))?;
             Ok(tokens.access_token)
         }
-        Err(e) if e.code == "invalid_grant" => {
+        Err(e) if matches!(e.code.as_str(), "invalid_grant" | "invalid_client") => {
             store.end(key)?;
-            Err(over())
-        }
-        Err(e) if e.code == "invalid_client" => {
-            store.end(key)?;
-            if let Some(profile) = store.get(key)? {
-                store.set_client_id(&profile.host, None)?;
-            }
             Err(over())
         }
         Err(e) => Err(e),
@@ -527,6 +547,7 @@ mod tests {
     fn profile(org: &str, name: &str, expires_in: i64) -> Profile {
         Profile {
             host: HOST.into(),
+            client_id: format!("client-{org}"),
             org_id: Some(org.into()),
             org_name: Some(name.into()),
             email: Some("ada@example.com".into()),
@@ -561,14 +582,16 @@ mod tests {
         }
     }
 
+    fn save(store: &ProfileStore, p: &Profile, s: &Secret) -> String {
+        store.save(p, s).unwrap();
+        p.key()
+    }
+
     /// A store with one login whose token needs a refresh.
     fn stale() -> (tempfile::TempDir, ProfileStore, String) {
         let dir = tempfile::tempdir().unwrap();
         let store = open(dir.path());
-        store.set_client_id(HOST, Some("cid")).unwrap();
-        let key = store
-            .save(&profile("org-1", "Acme", 30), &secret("old"))
-            .unwrap();
+        let key = save(&store, &profile("org-1", "Acme", 30), &secret("old"));
         (dir, store, key)
     }
 
@@ -576,7 +599,7 @@ mod tests {
     fn a_saved_login_round_trips() {
         let dir = tempfile::tempdir().unwrap();
         let (p, s) = (profile("org-1", "Acme", 3600), secret("1"));
-        let key = open(dir.path()).save(&p, &s).unwrap();
+        let key = save(&open(dir.path()), &p, &s);
         let again = open(dir.path());
         assert_eq!(again.get(&key).unwrap(), Some(p));
         assert_eq!(again.secret(&key).unwrap(), Some(s));
@@ -600,9 +623,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("mycorr");
-        open(&config)
-            .save(&profile("org-1", "Acme", 1), &secret("1"))
-            .unwrap();
+        save(&open(&config), &profile("org-1", "Acme", 1), &secret("1"));
         let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&config), 0o700);
         assert_eq!(mode(&config.join("credentials.json")), 0o600);
@@ -615,10 +636,7 @@ mod tests {
         let path = dir.path().join("profiles.json");
         fs::write(&path, "{ half").unwrap();
         assert_eq!(store.list().unwrap_err().code, "storage_failed");
-        assert_eq!(
-            store.set_client_id(HOST, None).unwrap_err().code,
-            "storage_failed"
-        );
+        assert_eq!(store.set_default("k").unwrap_err().code, "storage_failed");
         assert_eq!(fs::read_to_string(&path).unwrap(), "{ half");
     }
 
@@ -626,7 +644,7 @@ mod tests {
     fn removing_the_default_falls_back_only_to_a_single_login() {
         let dir = tempfile::tempdir().unwrap();
         let store = open(dir.path());
-        let keys = ["1", "2", "3"].map(|n| store.save(&profile(n, n, 1), &secret(n)).unwrap());
+        let keys = ["1", "2", "3"].map(|n| save(&store, &profile(n, n, 1), &secret(n)));
         store.remove(&keys[0]).unwrap();
         assert_eq!(store.default_key().unwrap(), None);
         assert_eq!(
@@ -647,7 +665,7 @@ mod tests {
             resolve(&store, None, None).unwrap_err().code,
             "not_logged_in"
         );
-        let [a, b, c] = ["a", "b", "c"].map(|n| store.save(&profile(n, n, 1), &secret(n)).unwrap());
+        let [a, b, c] = ["a", "b", "c"].map(|n| save(&store, &profile(n, n, 1), &secret(n)));
         assert_eq!(resolve(&store, Some("c"), Some("b")).unwrap(), c);
         assert_eq!(resolve(&store, None, Some("b")).unwrap(), b);
         assert_eq!(resolve(&store, None, None).unwrap(), a);
@@ -667,9 +685,7 @@ mod tests {
             resolve(&store, Some("acm"), None).unwrap_err().code,
             "unknown_org"
         );
-        store
-            .save(&profile("org-2", "Acme", 1), &secret("2"))
-            .unwrap();
+        save(&store, &profile("org-2", "Acme", 1), &secret("2"));
         let e = resolve(&store, Some("Acme"), None).unwrap_err();
         assert_eq!(
             (e.class, e.code.as_str()),
@@ -681,17 +697,16 @@ mod tests {
     fn a_token_far_from_expiry_is_returned_as_is() {
         let dir = tempfile::tempdir().unwrap();
         let store = open(dir.path());
-        let key = store
-            .save(&profile("org-1", "Acme", 3600), &secret("1"))
-            .unwrap();
-        let token = fresh_token(&store, &key, |_| panic!("no refresh is due")).unwrap();
+        let key = save(&store, &profile("org-1", "Acme", 3600), &secret("1"));
+        let token = fresh_token(&store, &key, |_, _| panic!("no refresh is due")).unwrap();
         assert_eq!(token, "access-1");
     }
 
     #[test]
     fn a_stale_token_is_refreshed_and_the_new_one_saved() {
         let (_dir, store, key) = stale();
-        let token = fresh_token(&store, &key, |old| {
+        let token = fresh_token(&store, &key, |login, old| {
+            assert_eq!(login.client_id, "client-org-1");
             assert_eq!(old, "refresh-old");
             Ok(tokens("new"))
         });
@@ -710,7 +725,7 @@ mod tests {
                     // Its own store, as another process would have.
                     let store = open(dir.path());
                     start.wait();
-                    let token = fresh_token(&store, &key, |_| {
+                    let token = fresh_token(&store, &key, |_, _| {
                         refreshes.fetch_add(1, Ordering::SeqCst);
                         thread::sleep(Duration::from_millis(100));
                         Ok(tokens("new"))
@@ -722,6 +737,64 @@ mod tests {
         assert_eq!(refreshes.load(Ordering::SeqCst), 1);
     }
 
+    /// Runs `other` while a refresh is waiting for the server.
+    fn during_refresh(
+        answer: Result<Tokens, ApiError>,
+        other: impl Fn(&ProfileStore, &str) + Sync,
+    ) -> (ProfileStore, String) {
+        let (dir, store, key) = stale();
+        let started = Barrier::new(2);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let _ = fresh_token(&store, &key, |_, _| {
+                    started.wait();
+                    thread::sleep(Duration::from_millis(200));
+                    answer.clone()
+                });
+            });
+            started.wait();
+            other(&open(dir.path()), &key);
+        });
+        // The files are gone after this, so read them into a store that stays.
+        let kept = tempfile::tempdir().unwrap().keep();
+        for file in ["profiles.json", "credentials.json"] {
+            fs::copy(dir.path().join(file), kept.join(file)).unwrap();
+        }
+        (open(&kept), key)
+    }
+
+    #[test]
+    fn a_login_during_a_refresh_is_not_undone_by_it() {
+        let (store, key) = during_refresh(
+            Err(refused("invalid_grant", ErrorClass::Auth)),
+            |store, _| {
+                save(store, &profile("org-1", "Acme", 3600), &secret("newest"));
+            },
+        );
+        assert_eq!(store.secret(&key).unwrap(), Some(secret("newest")));
+        assert!(store.get(&key).unwrap().unwrap().expires_at.is_some());
+    }
+
+    #[test]
+    fn a_logout_during_a_refresh_releases_the_new_secret_and_leaves_none() {
+        let (store, key) = during_refresh(Ok(tokens("new")), |store, key| {
+            let released = store.remove(key).unwrap().unwrap();
+            assert_eq!(released.secret, Some(secret("new")));
+        });
+        assert_eq!(store.secret(&key).unwrap(), None);
+        assert_eq!(store.get(&key).unwrap(), None);
+    }
+
+    #[test]
+    fn saving_over_a_login_releases_the_old_one() {
+        let (_dir, store, _) = stale();
+        let released = store
+            .save(&profile("org-1", "Acme", 3600), &secret("new"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(released.secret, Some(secret("old")));
+    }
+
     #[test]
     fn logins_saved_at_once_are_all_kept() {
         let dir = tempfile::tempdir().unwrap();
@@ -730,7 +803,7 @@ mod tests {
                 let store = open(dir.path());
                 scope.spawn(move || {
                     let n = n.to_string();
-                    store.save(&profile(&n, &n, 1), &secret(&n)).unwrap();
+                    save(&store, &profile(&n, &n, 1), &secret(&n));
                 });
             }
         });
@@ -745,7 +818,7 @@ mod tests {
     #[test]
     fn invalid_grant_drops_the_secret_and_says_session_expired() {
         let (_dir, store, key) = stale();
-        let e = fresh_token(&store, &key, |_| {
+        let e = fresh_token(&store, &key, |_, _| {
             Err(refused("invalid_grant", ErrorClass::Auth))
         })
         .unwrap_err();
@@ -755,21 +828,19 @@ mod tests {
         );
         assert_eq!(store.secret(&key).unwrap(), None);
         assert_eq!(store.get(&key).unwrap().unwrap().expires_at, None);
-        assert_eq!(store.client_id(HOST).unwrap().as_deref(), Some("cid"));
-        let again = fresh_token(&store, &key, |_| panic!("nothing left to refresh"));
+        let again = fresh_token(&store, &key, |_, _| panic!("nothing left to refresh"));
         assert_eq!(again.unwrap_err().code, "session_expired");
     }
 
     #[test]
-    fn invalid_client_during_refresh_drops_the_secret_and_the_client_id() {
+    fn invalid_client_during_refresh_ends_the_login() {
         let (_dir, store, key) = stale();
-        let e = fresh_token(&store, &key, |_| {
+        let e = fresh_token(&store, &key, |_, _| {
             Err(refused("invalid_client", ErrorClass::Auth))
         })
         .unwrap_err();
         assert_eq!(e.code, "session_expired");
         assert_eq!(store.secret(&key).unwrap(), None);
-        assert_eq!(store.client_id(HOST).unwrap(), None);
     }
 
     #[test]
@@ -783,7 +854,7 @@ mod tests {
         ];
         for (code, class) in failures {
             let (_dir, store, key) = stale();
-            let e = fresh_token(&store, &key, |_| Err(refused(code, class))).unwrap_err();
+            let e = fresh_token(&store, &key, |_, _| Err(refused(code, class))).unwrap_err();
             assert_eq!((e.code.as_str(), e.class), (code, class));
             assert_eq!(store.secret(&key).unwrap(), Some(secret("old")), "{code}");
             assert!(
@@ -799,7 +870,7 @@ mod tests {
     #[ignore = "writes to the system keychain"]
     fn the_keychain_keeps_and_forgets_a_secret() {
         let keychain = keychain::Keychain {
-            service: "mycorr-cli-test",
+            service: "mycorr-cli-test".into(),
         };
         let key = format!("test-{}", std::process::id());
         // As long as a real login, which Windows has to accept.
@@ -820,7 +891,7 @@ mod tests {
     #[test]
     fn asking_for_the_file_never_touches_the_keychain() {
         let dir = tempfile::tempdir().unwrap();
-        default_backend(dir.path(), true)
+        default_backend(dir.path(), true, true)
             .set("k", &secret("1"))
             .unwrap();
         assert!(dir.path().join("credentials.json").exists());

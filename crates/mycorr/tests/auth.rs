@@ -17,6 +17,8 @@ use url::Url;
 struct World {
     clients: Vec<String>,
     registered: usize,
+    /// How many times `whoami` answers 503 first.
+    whoami_outages: usize,
     whoami: Option<Response>,
     notice: Option<&'static str>,
 }
@@ -156,6 +158,10 @@ fn answer(world: &mut World, r: &Request) -> Response {
             })
             .to_string(),
         ),
+        "/server/api/whoami" if world.whoami_outages > 0 => {
+            world.whoami_outages -= 1;
+            Response::new(503, r#"{"error":"token_check_failed"}"#)
+        }
         "/server/api/whoami" => world.whoami.clone().unwrap_or_else(|| who("org-1")),
         "/revoke" => Response::new(200, ""),
         _ => Response::new(404, ""),
@@ -193,25 +199,6 @@ fn login_stores_the_profile_and_prints_the_org() {
         s.sent("/server/api/whoami")[0].headers["authorization"],
         "Bearer SECRET-access"
     );
-}
-
-#[test]
-fn login_registers_once_then_reuses_the_client_id() {
-    let s = Setup::new();
-    let (_, first) = s.login_with(&[], "code=good");
-    let (_, second) = s.login_with(&[], "code=good");
-    assert_eq!(first["client_id"], second["client_id"]);
-    assert_eq!(s.sent("/register").len(), 1);
-}
-
-#[test]
-fn an_unknown_client_id_registers_again() {
-    let s = Setup::new();
-    s.login("org-1");
-    s.world.lock().unwrap().clients.clear();
-    let (out, asked) = s.login_with(&[], "code=good");
-    assert_eq!(out.status.code(), Some(0), "{}", err(&out));
-    assert_eq!(asked["client_id"], "client-2");
 }
 
 #[test]
@@ -416,4 +403,80 @@ fn a_notice_header_reaches_stderr() {
         let out = s.command(args).env("MYCORR_TOKEN", "t").output().unwrap();
         assert_eq!(err(&out), expected);
     }
+}
+
+/// The client ids and tokens the server was asked to revoke.
+fn revoked(s: &Setup) -> Vec<(String, String)> {
+    let mut all: Vec<_> = s
+        .sent("/revoke")
+        .iter()
+        .map(|r| {
+            let form: HashMap<_, _> = url::form_urlencoded::parse(r.body.as_bytes())
+                .into_owned()
+                .collect();
+            (form["client_id"].clone(), form["token"].clone())
+        })
+        .collect();
+    all.sort();
+    all
+}
+
+fn both_tokens_of(client: &str) -> Vec<(String, String)> {
+    ["SECRET-access", "SECRET-refresh"]
+        .map(|t| (client.to_owned(), t.to_owned()))
+        .to_vec()
+}
+
+/// The server ends a client's earlier logins at each new one, whatever the org.
+#[test]
+fn each_login_is_its_own_client_and_logs_out_as_itself() {
+    let s = Setup::new();
+    s.login("org-1");
+    s.login("org-2");
+    assert_eq!(s.sent("/register").len(), 2);
+    assert!(revoked(&s).is_empty());
+    let out = s.run(&["auth", "logout", "--org", "org-1"]);
+    assert_eq!(out.status.code(), Some(0), "{}", err(&out));
+    assert_eq!(revoked(&s), both_tokens_of("client-1"));
+}
+
+#[test]
+fn logging_in_again_to_an_org_ends_the_login_it_replaces() {
+    let s = Setup::new();
+    s.login("org-1");
+    s.login("org-1");
+    assert_eq!(revoked(&s), both_tokens_of("client-1"));
+    let out = s.run(&["auth", "status", "--json"]);
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["logins"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn a_short_outage_after_consent_does_not_lose_the_login() {
+    let s = Setup::new();
+    s.world.lock().unwrap().whoami_outages = 1;
+    let (out, _) = s.login_with(&[], "code=good");
+    assert_eq!(out.status.code(), Some(0), "{}", err(&out));
+}
+
+#[test]
+fn a_login_that_cannot_finish_is_ended_and_leaves_the_old_one_alone() {
+    let s = Setup::new();
+    s.login("org-1");
+    s.world.lock().unwrap().whoami_outages = 100;
+    let (out, _) = s.login_with(&["--json"], "code=good");
+    assert_eq!(out.status.code(), Some(8), "{}", err(&out));
+    assert_eq!(revoked(&s), both_tokens_of("client-2"));
+    assert_eq!(s.run(&["auth", "status"]).status.code(), Some(0));
+}
+
+#[test]
+fn logout_says_so_when_there_was_no_token_to_end() {
+    let s = Setup::new();
+    s.login("org-1");
+    std::fs::remove_file(s.dir.path().join("credentials.json")).unwrap();
+    let out = s.run(&["auth", "logout", "--json"]);
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["revoked"], false);
+    assert!(err(&out).contains("notice"), "{}", err(&out));
 }

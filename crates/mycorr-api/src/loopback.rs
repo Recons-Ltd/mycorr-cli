@@ -98,15 +98,16 @@ fn serve(
         .set_read_timeout(Some(timeout.max(Duration::from_millis(1))))
         .ok()?;
     let mut reader = BufReader::new(stream.take(LONGEST_REQUEST));
-    let mut first = String::new();
-    reader.read_line(&mut first).ok()?;
+    let mut first = Vec::new();
+    reader.read_until(b'\n', &mut first).ok()?;
     // Closing a socket with unread headers resets it before the page is shown.
-    let mut header = String::new();
-    while reader.read_line(&mut header).ok()? > 2 {
+    // They can hold any bytes and are not worth losing the login over.
+    let mut header = Vec::new();
+    while reader.read_until(b'\n', &mut header).is_ok_and(|n| n > 2) {
         header.clear();
     }
 
-    let answer = parse(&first, state);
+    let answer = parse(&String::from_utf8_lossy(&first), state);
     let (status, text) = match &answer {
         Some(Ok(_)) => ("200 OK", "You are signed in. You can close this tab."),
         Some(Err(_)) => (
@@ -249,6 +250,23 @@ mod tests {
         assert_eq!(listener.wait("good", Duration::from_secs(5)).unwrap(), "c");
         assert!(start.elapsed() < Duration::from_secs(2));
         browser.join().unwrap();
+    }
+
+    #[test]
+    fn a_header_that_is_not_text_does_not_lose_the_code() {
+        let listener = Listener::bind().unwrap();
+        let port = Url::parse(listener.redirect_uri()).unwrap().port().unwrap();
+        let browser = thread::spawn(move || {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream
+                .write_all(b"GET /callback?code=c&state=good HTTP/1.1\r\ncookie: a=\xe9\r\n\r\n")
+                .unwrap();
+            let mut page = String::new();
+            stream.read_to_string(&mut page).unwrap();
+            page
+        });
+        assert_eq!(listener.wait("good", Duration::from_secs(2)).unwrap(), "c");
+        assert!(browser.join().unwrap().contains("You are signed in"));
     }
 
     #[test]
