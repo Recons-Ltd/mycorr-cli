@@ -160,6 +160,72 @@ impl SecretBackend for FileBackend {
     }
 }
 
+/// The system keychain, or a private file where there is none or `use_file` asks.
+#[must_use]
+pub fn default_backend(dir: &Path, use_file: bool) -> Box<dyn SecretBackend> {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    if !use_file {
+        return Box::new(keychain::Keychain {
+            service: "mycorr-cli",
+        });
+    }
+    let _ = use_file;
+    Box::new(FileBackend::new(dir))
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod keychain {
+    use keyring::{Entry, Error};
+
+    use super::{ApiError, ErrorClass, Secret, SecretBackend};
+
+    pub struct Keychain {
+        pub service: &'static str,
+    }
+
+    impl Keychain {
+        fn entry(&self, key: &str) -> Result<Entry, ApiError> {
+            Entry::new(self.service, key).map_err(|e| failed(&e))
+        }
+    }
+
+    impl SecretBackend for Keychain {
+        fn get(&self, key: &str) -> Result<Option<Secret>, ApiError> {
+            match self.entry(key)?.get_secret() {
+                Ok(bytes) => serde_json::from_slice(&bytes)
+                    .map(Some)
+                    .map_err(|_| failed(&"the saved login is damaged")),
+                Err(Error::NoEntry) => Ok(None),
+                Err(e) => Err(failed(&e)),
+            }
+        }
+
+        fn set(&self, key: &str, secret: &Secret) -> Result<(), ApiError> {
+            let bytes = serde_json::to_vec(secret).map_err(|e| failed(&e))?;
+            self.entry(key)?.set_secret(&bytes).map_err(|e| failed(&e))
+        }
+
+        fn delete(&self, key: &str) -> Result<(), ApiError> {
+            match self.entry(key)?.delete_credential() {
+                Ok(()) | Err(Error::NoEntry) => Ok(()),
+                Err(e) => Err(failed(&e)),
+            }
+        }
+    }
+
+    fn failed(e: &dyn std::fmt::Display) -> ApiError {
+        ApiError {
+            status: None,
+            code: "keychain_failed".into(),
+            message: format!("the system keychain could not be used: {e}"),
+            hint: Some(
+                "set MYCORR_CREDENTIALS=file to keep logins in a private file instead".into(),
+            ),
+            class: ErrorClass::Other,
+        }
+    }
+}
+
 impl ProfileStore {
     /// # Errors
     /// When the directory cannot be created.
@@ -725,6 +791,39 @@ mod tests {
                 "{code}"
             );
         }
+    }
+
+    /// Uses the real keychain, so it runs only when asked: CI does on macOS and Windows.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    #[ignore = "writes to the system keychain"]
+    fn the_keychain_keeps_and_forgets_a_secret() {
+        let keychain = keychain::Keychain {
+            service: "mycorr-cli-test",
+        };
+        let key = format!("test-{}", std::process::id());
+        // As long as a real login, which Windows has to accept.
+        let long = Secret {
+            access_token: "a".repeat(1200),
+            refresh_token: "r".repeat(100),
+        };
+        assert_eq!(keychain.get(&key).unwrap(), None);
+        for secret in [secret("1"), long] {
+            keychain.set(&key, &secret).unwrap();
+            assert_eq!(keychain.get(&key).unwrap(), Some(secret));
+        }
+        keychain.delete(&key).unwrap();
+        keychain.delete(&key).unwrap();
+        assert_eq!(keychain.get(&key).unwrap(), None);
+    }
+
+    #[test]
+    fn asking_for_the_file_never_touches_the_keychain() {
+        let dir = tempfile::tempdir().unwrap();
+        default_backend(dir.path(), true)
+            .set("k", &secret("1"))
+            .unwrap();
+        assert!(dir.path().join("credentials.json").exists());
     }
 
     #[test]
