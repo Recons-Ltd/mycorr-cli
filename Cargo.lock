@@ -1058,7 +1058,7 @@ dependencies = [
 
 [[package]]
 name = "mycorr"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "clap",
  "mycorr-api",
@@ -1072,7 +1072,7 @@ dependencies = [
 
 [[package]]
 name = "mycorr-api"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "base64",
  "getrandom 0.4.4",
@@ -1598,7 +1598,7 @@ dependencies = [
 
 [[package]]
 name = "test-server"
-version = "0.0.0"
+version = "0.0.1"
 
 [[package]]
 name = "time"
