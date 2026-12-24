@@ -17,6 +17,7 @@ fn main() -> ExitCode {
     match cli.command {
         Command::Auth(auth) => commands::auth::run(cli.json, auth),
         Command::Commands => commands::tree::run(cli.json),
+        Command::Table(table) => commands::table::run(cli.json, &table),
         Command::Version => commands::version::run(cli.json),
     }
 }

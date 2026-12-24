@@ -19,16 +19,25 @@ pub struct Request {
 pub struct Response {
     status: u16,
     headers: Vec<(String, String)>,
-    body: String,
+    body: Vec<u8>,
+    is_cut: bool,
 }
 
 impl Response {
-    pub fn new(status: u16, body: impl Into<String>) -> Self {
+    pub fn new(status: u16, body: impl Into<Vec<u8>>) -> Self {
         Self {
             status,
             headers: Vec::new(),
             body: body.into(),
+            is_cut: false,
         }
+    }
+
+    /// Promises more bytes than it sends, like a connection that drops.
+    #[must_use]
+    pub fn cut(mut self) -> Self {
+        self.is_cut = true;
+        self
     }
 
     #[must_use]
@@ -85,13 +94,13 @@ fn serve(mut stream: &TcpStream, log: &Mutex<Vec<Request>>, answer: &dyn Fn(&Req
     let mut head = format!(
         "HTTP/1.1 {} Test\r\nconnection: close\r\ncontent-length: {}\r\n",
         r.status,
-        r.body.len()
+        r.body.len() + usize::from(r.is_cut)
     );
     for (name, value) in &r.headers {
         head.push_str(&format!("{name}: {value}\r\n"));
     }
     // A client that hung up early is the client's test to judge.
-    let _ = write!(stream, "{head}\r\n{}", r.body);
+    let _ = write!(stream, "{head}\r\n").and_then(|()| stream.write_all(&r.body));
 }
 
 fn read(stream: &TcpStream) -> Option<Request> {

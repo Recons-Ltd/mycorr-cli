@@ -1,0 +1,25 @@
+[package]
+name = "mycorr-data"
+description = "Reads and writes table files for the Mycorr CLI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+arrow-array = "60.2.0"
+arrow-cast = "60.2.0"
+arrow-csv = "60.2.0"
+arrow-ipc = "60.2.0"
+arrow-schema = "60.2.0"
+mycorr-api = { version = "0.0.1", path = "../mycorr-api" }
+parquet = { version = "60.2.0", default-features = false, features = ["arrow", "snap"] }
+serde_json = "1.0.157"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

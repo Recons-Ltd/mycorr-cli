@@ -1,18 +1,17 @@
-use std::path::PathBuf;
 use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
 
 use mycorr_api::error::{ApiError, ErrorClass};
-use mycorr_api::http::Client;
 use mycorr_api::loopback::Listener;
 use mycorr_api::oauth::{self, Authorize, Tokens};
-use mycorr_api::store::{self, Profile, ProfileStore, Released, Secret};
+use mycorr_api::store::{self, Profile, Released, Secret};
 use mycorr_api::whoami::{self, WhoAmI};
 use serde::Serialize;
 
 use crate::cli::{Auth, Login};
-use crate::output::{self, CLI_VERSION};
+use crate::commands::session::{self, Session, env_token, gone, open_store};
+use crate::output;
 
 /// A login as people and scripts see it. It never holds a token.
 #[derive(Serialize)]
@@ -42,38 +41,15 @@ struct LoggedOut {
 }
 
 pub fn run(json: bool, auth: Auth) -> ExitCode {
-    let mut session = Session { json, client: None };
-    let result = match auth {
+    session::run(json, |session| match auth {
         Auth::Login(args) => session.login(&args),
         Auth::Status(args) => session.status(&args.host),
         Auth::Switch { org } => session.switch(&org),
         Auth::Logout { org } => session.logout(org.as_deref()),
-    };
-    let client = session.client.as_ref();
-    for notice in client.map(Client::notices).unwrap_or_default() {
-        output::notice(json, &notice);
-    }
-    result.unwrap_or_else(|e| {
-        let version = client.and_then(Client::server_version);
-        output::fail(json, &e, version.as_deref())
     })
 }
 
-struct Session {
-    json: bool,
-    /// The last server spoken to, for its notices and its version.
-    client: Option<Client>,
-}
-
 impl Session {
-    fn connect(&mut self, host: &str, token: Option<String>) -> Result<&Client, ApiError> {
-        let client = Client::new(host, CLI_VERSION)?;
-        Ok(self.client.insert(match token {
-            Some(token) => client.with_token(token),
-            None => client,
-        }))
-    }
-
     fn login(&mut self, args: &Login) -> Result<ExitCode, ApiError> {
         let json = self.json;
         let store = open_store()?;
@@ -172,14 +148,7 @@ impl Session {
     fn status(&mut self, host: &str) -> Result<ExitCode, ApiError> {
         let logins = if let Some(token) = env_token() {
             let client = self.connect(host, Some(token))?;
-            let who = whoami::fetch(client).map_err(|e| match e.class {
-                ErrorClass::Auth => ApiError {
-                    message: "the server did not accept the token in MYCORR_TOKEN".into(),
-                    hint: Some("replace MYCORR_TOKEN, or unset it to use a saved login".into()),
-                    ..e
-                },
-                _ => e,
-            })?;
+            let who = whoami::fetch(client).map_err(session::explain_rejection)?;
             vec![view(
                 None,
                 profile(client.origin(), String::new(), who),
@@ -250,39 +219,6 @@ impl Session {
     }
 }
 
-fn open_store() -> Result<ProfileStore, ApiError> {
-    let dir = config_dir().ok_or_else(|| ApiError {
-        status: None,
-        code: "no_config_dir".into(),
-        message: "there is no home directory to keep logins in".into(),
-        hint: Some("set MYCORR_CONFIG_DIR to a private directory".into()),
-        class: ErrorClass::Other,
-    })?;
-    let is_custom_dir = env("MYCORR_CONFIG_DIR").is_some();
-    let use_file = env("MYCORR_CREDENTIALS").is_some_and(|v| v == "file");
-    let secrets = store::default_backend(&dir, is_custom_dir, use_file);
-    ProfileStore::open(&dir, secrets)
-}
-
-fn config_dir() -> Option<PathBuf> {
-    if let Some(dir) = env("MYCORR_CONFIG_DIR") {
-        return Some(dir.into());
-    }
-    if cfg!(windows) {
-        return env("APPDATA").map(|dir| PathBuf::from(dir).join("mycorr"));
-    }
-    std::env::home_dir().map(|home| home.join(".config").join("mycorr"))
-}
-
-fn env_token() -> Option<String> {
-    env("MYCORR_TOKEN")
-}
-
-/// A variable set to nothing counts as not set.
-fn env(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|v| !v.is_empty())
-}
-
 fn profile(host: String, client_id: String, who: WhoAmI) -> Profile {
     let (org_id, org_name) = who.org.map(|o| (o.id, o.name)).unzip();
     Profile {
@@ -326,14 +262,4 @@ fn status_line(v: &LoginView) -> String {
         (Some(_), true) => "",
     };
     format!("{mark} {} on {}{source}", describe(v), v.host)
-}
-
-fn gone() -> ApiError {
-    ApiError {
-        status: None,
-        code: "not_logged_in".into(),
-        message: "that login was just removed".into(),
-        hint: Some("log in with `mycorr auth login`".into()),
-        class: ErrorClass::Auth,
-    }
 }
