@@ -24,8 +24,6 @@ jobs:
       matrix:
         include:
           - { target: aarch64-apple-darwin, os: macos-15 }
-          # Built on Apple silicon and run through Rosetta: Intel machines are scarce.
-          - { target: x86_64-apple-darwin, os: macos-15 }
           - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
           - { target: x86_64-unknown-linux-musl, os: ubuntu-24.04 }
           - { target: x86_64-pc-windows-msvc, os: windows-2025 }
@@ -92,7 +90,7 @@ jobs:
       - name: Write the checksums
         working-directory: files
         run: |
-          [ "$(ls | wc -l)" -eq 5 ]
+          [ "$(ls | wc -l)" -eq 4 ]
           sha256sum -- * > ../SHA256SUMS
           mv ../SHA256SUMS .
           cat SHA256SUMS
