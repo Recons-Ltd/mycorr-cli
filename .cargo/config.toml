@@ -1,0 +1,3 @@
+# Without this the binary needs a Visual C++ runtime that a clean Windows lacks.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
