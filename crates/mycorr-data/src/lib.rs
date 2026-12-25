@@ -128,6 +128,8 @@ enum Shape<'a> {
     Labels(&'a BTreeMap<u32, String>),
     JsonList,
     Micros,
+    /// Parquet has no timestamps in seconds and would store plain numbers.
+    Millis(DataType),
 }
 
 fn plan<'a>(
@@ -169,12 +171,16 @@ fn plan<'a>(
                     Shape::JsonList
                 }
                 (DataType::Duration(_), _) => Shape::Micros,
+                (DataType::Timestamp(TimeUnit::Second, zone), _) if format == Format::Parquet => {
+                    Shape::Millis(DataType::Timestamp(TimeUnit::Millisecond, zone.clone()))
+                }
                 _ => Shape::AsIs,
             };
-            let data_type = match shape {
+            let data_type = match &shape {
                 Shape::AsIs => field.data_type().clone(),
                 Shape::Labels(_) | Shape::JsonList => DataType::Utf8,
                 Shape::Micros => DataType::Int64,
+                Shape::Millis(millis) => millis.clone(),
             };
             Ok(Planned {
                 index,
@@ -189,6 +195,7 @@ impl Shape<'_> {
     fn apply(&self, array: &ArrayRef) -> Result<ArrayRef, ArrowError> {
         Ok(match self {
             Self::AsIs => Arc::clone(array),
+            Self::Millis(millis) => arrow_cast::cast(array, millis)?,
             Self::Micros => {
                 let micros = arrow_cast::cast(array, &DataType::Duration(TimeUnit::Microsecond))?;
                 arrow_cast::cast(&micros, &DataType::Int64)?
@@ -235,7 +242,9 @@ fn incomplete(why: impl std::fmt::Display) -> ApiError {
 #[cfg(test)]
 mod tests {
     use arrow_array::builder::{ListBuilder, StringBuilder, UInt32Builder};
-    use arrow_array::{DurationMicrosecondArray, Int64Array, TimestampMicrosecondArray};
+    use arrow_array::{
+        DurationMicrosecondArray, Int64Array, TimestampMicrosecondArray, TimestampSecondArray,
+    };
     use arrow_ipc::writer::StreamWriter;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReader;
 
@@ -280,6 +289,10 @@ mod tests {
                 "col-5",
                 Arc::new(TimestampMicrosecondArray::from(vec![Some(0), None, None])),
             ),
+            (
+                "col-6",
+                Arc::new(TimestampSecondArray::from(vec![Some(1), None, None])),
+            ),
         ];
         let batch =
             RecordBatch::try_from_iter_with_nullable(arrays.into_iter().map(|(n, a)| (n, a, true)))
@@ -296,6 +309,7 @@ mod tests {
             ("col-3", column("Tags", "List<String>", &[])),
             ("col-4", column("Took", "Duration", &[])),
             ("col-5", column("At", "Timestamp", &[])),
+            ("col-6", column("Until", "Timestamp", &[])),
         ];
         (
             writer.into_inner().unwrap(),
@@ -314,11 +328,12 @@ mod tests {
             export(&stream[..], &mut out, Format::Csv, &columns).unwrap(),
             4
         );
-        let first =
-            "\"x,\"\"y\"\"\",France,\"[\"\"a, b\"\",\"\"c\"\"]\",1500000,1970-01-01T00:00:00\n";
+        let first = "\"x,\"\"y\"\"\",France,\"[\"\"a, b\"\",\"\"c\"\"]\",1500000,1970-01-01T00:00:00,1970-01-01T00:00:01\n";
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            format!("Name,Country,Tags,Took,At\n{first},\"Spain, France\",[],,\né,,,0,\n{first}")
+            format!(
+                "Name,Country,Tags,Took,At,Until\n{first},\"Spain, France\",[],,,\né,,,0,,\n{first}"
+            )
         );
     }
 
@@ -341,7 +356,7 @@ mod tests {
         assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 4);
         let schema = batches[0].schema();
         let names: Vec<_> = schema.fields().iter().map(|f| f.name().as_str()).collect();
-        assert_eq!(names, ["Name", "Country", "Tags", "Took", "At"]);
+        assert_eq!(names, ["Name", "Country", "Tags", "Took", "At", "Until"]);
         assert_eq!(
             batches[0].column(1).as_string::<i32>().value(1),
             "Spain, France"
@@ -351,6 +366,11 @@ mod tests {
             schema.field(4).data_type(),
             DataType::Timestamp(..)
         ));
+        // Parquet stores seconds as a plain number.
+        assert_eq!(
+            *schema.field(5).data_type(),
+            DataType::Timestamp(TimeUnit::Millisecond, None)
+        );
     }
 
     /// The Arrow reader alone takes a stream cut between two batches as whole.
