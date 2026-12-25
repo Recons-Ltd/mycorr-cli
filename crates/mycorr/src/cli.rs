@@ -89,7 +89,7 @@ pub struct Login {
 pub enum Table {
     /// Save a table as a CSV or Parquet file.
     #[command(
-        after_help = "Examples:\n  mycorr table export tab-0199... --output sales.csv\n  mycorr table export tab-0199... --output sales.parquet --at v2"
+        after_help = "Examples:\n  mycorr table export tab-0199... --output sales.csv\n  mycorr table export tab-0199... --output sales.parquet --at 2"
     )]
     Export(Export),
 }
