@@ -1,5 +1,6 @@
 //! HTTP to one Mycorr host, with every failure turned into an [`ApiError`].
 
+use std::io::Read;
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
@@ -87,6 +88,43 @@ impl Client {
             }
             .call()
         })
+    }
+
+    /// The body of a download, which may take longer than any other answer.
+    ///
+    /// # Errors
+    /// When the server refuses or cannot be reached.
+    pub fn get_stream(&self, path: &str) -> Result<impl Read + use<>, ApiError> {
+        let url = self.url(path)?;
+        let request = || {
+            let request = self.agent.get(url.as_str());
+            match self.bearer(&url) {
+                Some(bearer) => request.header("authorization", bearer),
+                None => request,
+            }
+            // ponytail: a server that stalls mid-body is waited on for ever.
+            // Add an idle timeout if that is seen.
+            .config()
+            .timeout_global(None)
+            .timeout_connect(Some(TIMEOUT))
+            .timeout_recv_response(Some(TIMEOUT))
+            .build()
+            .call()
+        };
+        let mut may_retry = true;
+        loop {
+            let mut response = self.receive(request)?;
+            if response.status().is_success() {
+                return Ok(response.into_body().into_reader());
+            }
+            let status = response.status().as_u16();
+            let body = text(&mut response)?;
+            match wait_before_retry(status, &body).filter(|_| may_retry) {
+                Some(wait) => thread::sleep(wait),
+                None => return Err(refusal(status, &body)),
+            }
+            may_retry = false;
+        }
     }
 
     /// # Errors
@@ -185,7 +223,17 @@ impl Client {
         &self,
         request: impl Fn() -> Result<http::Response<ureq::Body>, ureq::Error>,
     ) -> Result<(u16, String), ApiError> {
-        let mut response = request().map_err(|e| unreachable_host(&e))?;
+        let mut response = self.receive(request)?;
+        let status = response.status().as_u16();
+        Ok((status, text(&mut response)?))
+    }
+
+    /// Sends a request and keeps what the answer's headers say.
+    fn receive(
+        &self,
+        request: impl Fn() -> Result<http::Response<ureq::Body>, ureq::Error>,
+    ) -> Result<http::Response<ureq::Body>, ApiError> {
+        let response = request().map_err(|e| unreachable_host(&e))?;
         let header = |name| {
             let value = response.headers().get(name)?.to_str().ok()?;
             Some(value.to_owned())
@@ -199,13 +247,15 @@ impl Client {
                 notices.push(notice);
             }
         }
-        let status = response.status().as_u16();
-        let body = response
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| unreachable_host(&e))?;
-        Ok((status, body))
+        Ok(response)
     }
+}
+
+fn text(response: &mut http::Response<ureq::Body>) -> Result<String, ApiError> {
+    response
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| unreachable_host(&e))
 }
 
 /// The class of a refusal that is not from an OAuth endpoint.
@@ -247,18 +297,33 @@ fn wait_before_retry(status: u16, body: &str) -> Option<Duration> {
 fn refusal(status: u16, body: &str) -> ApiError {
     let body: Value = serde_json::from_str(body).unwrap_or_default();
     let field = |name: &str| body[name].as_str().map(str::to_owned);
+    // `/data` puts a sentence where the other doors put a code.
+    let (code, sentence) = match field("error") {
+        Some(e) if e.contains(' ') => (None, Some(e)),
+        e => (e, None),
+    };
+    // Waiting does not bring back an allowance that is spent for the month.
+    let is_quota = code
+        .as_ref()
+        .is_some_and(|c| c.ends_with("_quota_exceeded"));
     ApiError {
         status: Some(status),
-        code: field("error").unwrap_or_else(|| format!("http_{status}")),
         message: field("error_description")
             .or_else(|| field("message"))
             .or_else(|| body.as_str().map(str::to_owned))
-            .or_else(|| field("error").map(|e| format!("the server refused: {e}")))
+            .or(sentence)
+            .or_else(|| code.as_ref().map(|e| format!("the server refused: {e}")))
             .unwrap_or_else(|| format!("the server answered with status {status}")),
-        hint: body["retry_after_secs"]
-            .as_u64()
-            .map(|s| format!("try again in {} seconds", s.max(1))),
-        class: classify(status),
+        code: code.unwrap_or_else(|| format!("http_{status}")),
+        hint: body["retry_after_secs"].as_u64().map(|s| match s / 86_400 {
+            0 => format!("try again in {} seconds", s.max(1)),
+            days => format!("try again in {} days", days + 1),
+        }),
+        class: if is_quota {
+            ErrorClass::Limit
+        } else {
+            classify(status)
+        },
     }
 }
 
@@ -324,6 +389,25 @@ mod tests {
             assert_eq!(request.headers["authorization"], "Bearer secret");
         }
         assert!(!other.requests()[0].headers.contains_key("authorization"));
+    }
+
+    /// `/data` answers with a sentence where the other doors send a code.
+    #[test]
+    fn a_sentence_in_error_is_the_message_and_not_a_code() {
+        let e = refused(403, r#"{"status":403,"error":"Forbidden: not yours"}"#);
+        assert_eq!(
+            (e.code.as_str(), e.message.as_str()),
+            ("http_403", "Forbidden: not yours")
+        );
+    }
+
+    #[test]
+    fn a_spent_allowance_is_a_limit_and_not_worth_a_retry() {
+        let e = refused(
+            429,
+            r#"{"error":"egress_quota_exceeded","retry_after_secs":900000}"#,
+        );
+        assert_eq!(e.class, ErrorClass::Limit);
     }
 
     #[test]

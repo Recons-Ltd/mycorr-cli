@@ -1,4 +1,10 @@
-use clap::{Args, Parser, Subcommand};
+use std::path::PathBuf;
+
+use clap::builder::NonEmptyStringValueParser;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use serde::Serialize;
+
+const DEFAULT_HOST: &str = "https://space.mycorr.app";
 
 /// Work with Mycorr from the command line.
 #[derive(Debug, Parser)]
@@ -21,6 +27,9 @@ pub enum Command {
     /// List every command and its options, for scripts and agents.
     #[command(after_help = "Examples:\n  mycorr commands --json")]
     Commands,
+    /// Work with a table.
+    #[command(subcommand)]
+    Table(Table),
     /// Print the version of this CLI.
     #[command(after_help = "Examples:\n  mycorr version\n  mycorr version --json")]
     Version,
@@ -54,7 +63,7 @@ pub enum Auth {
 #[derive(Debug, Args)]
 pub struct HostArg {
     /// The Mycorr server to use.
-    #[arg(long, env = "MYCORR_HOST", default_value = "https://space.mycorr.app")]
+    #[arg(long, env = "MYCORR_HOST", default_value = DEFAULT_HOST)]
     pub host: String,
 }
 
@@ -74,4 +83,44 @@ pub struct Login {
     /// Seconds to wait for the browser.
     #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=300))]
     pub timeout: u64,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Table {
+    /// Save a table as a CSV or Parquet file.
+    #[command(
+        after_help = "Examples:\n  mycorr table export tab-0199... --output sales.csv\n  mycorr table export tab-0199... --output sales.parquet --at 2"
+    )]
+    Export(Export),
+}
+
+#[derive(Debug, Args)]
+pub struct Export {
+    /// The table's id, which starts with `tab-`.
+    pub table: String,
+    /// The file to write.
+    #[arg(long, short)]
+    pub output: PathBuf,
+    /// The kind of file. Read from the file's name when left out.
+    #[arg(long)]
+    pub format: Option<ExportFormat>,
+    /// A version number or a checkpoint's name.
+    #[arg(long, default_value = "latest", value_parser = NonEmptyStringValueParser::new())]
+    pub at: String,
+    /// Replace the file if it exists.
+    #[arg(long)]
+    pub force: bool,
+    /// An org's id or exact name. The default org when left out.
+    #[arg(long, env = "MYCORR_ORG")]
+    pub org: Option<String>,
+    /// The Mycorr server to use with `MYCORR_TOKEN`. A saved login has its own.
+    #[arg(long, env = "MYCORR_HOST", default_value = DEFAULT_HOST)]
+    pub host: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum ExportFormat {
+    Csv,
+    Parquet,
 }
