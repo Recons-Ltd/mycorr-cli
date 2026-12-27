@@ -12,7 +12,9 @@ pub struct Request {
     pub path: String,
     /// Names are lowercase.
     pub headers: HashMap<String, String>,
+    /// The body as text, with anything else replaced.
     pub body: String,
+    pub bytes: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -128,6 +130,7 @@ fn read(stream: &TcpStream) -> Option<Request> {
         method,
         path,
         headers,
-        body: String::from_utf8(body).ok()?,
+        body: String::from_utf8_lossy(&body).into_owned(),
+        bytes: body,
     })
 }

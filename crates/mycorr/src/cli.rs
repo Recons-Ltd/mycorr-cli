@@ -92,6 +92,11 @@ pub enum Table {
         after_help = "Examples:\n  mycorr table export tab-0199... --output sales.csv\n  mycorr table export tab-0199... --output sales.parquet --at 2"
     )]
     Export(Export),
+    /// Create a table in a model from a Parquet or Arrow file.
+    #[command(
+        after_help = "Examples:\n  mycorr table import sales.parquet --model mod-0199...\n  mycorr table import sales.parquet --model mod-0199... --name Sales --key region,id"
+    )]
+    Import(Import),
 }
 
 #[derive(Debug, Args)]
@@ -110,6 +115,27 @@ pub struct Export {
     /// Replace the file if it exists.
     #[arg(long)]
     pub force: bool,
+    /// An org's id or exact name. The default org when left out.
+    #[arg(long, env = "MYCORR_ORG")]
+    pub org: Option<String>,
+    /// The Mycorr server to use with `MYCORR_TOKEN`. A saved login has its own.
+    #[arg(long, env = "MYCORR_HOST", default_value = DEFAULT_HOST)]
+    pub host: String,
+}
+
+#[derive(Debug, Args)]
+pub struct Import {
+    /// The file to read.
+    pub file: PathBuf,
+    /// The id of the model to put the table in, which starts with `mod-`.
+    #[arg(long)]
+    pub model: String,
+    /// The table's name. The file's name when left out.
+    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
+    pub name: Option<String>,
+    /// The columns that together name a row, separated by commas.
+    #[arg(long, value_delimiter = ',', value_parser = NonEmptyStringValueParser::new())]
+    pub key: Vec<String>,
     /// An org's id or exact name. The default org when left out.
     #[arg(long, env = "MYCORR_ORG")]
     pub org: Option<String>,

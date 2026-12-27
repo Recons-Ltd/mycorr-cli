@@ -1,4 +1,6 @@
-//! Turns a table's Arrow stream into a file people can open.
+//! Turns a table's Arrow stream into a file people can open, and back.
+
+mod import;
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufReader, Read, Write};
@@ -12,6 +14,8 @@ use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef, TimeUnit};
 use mycorr_api::error::{ApiError, ErrorClass};
 use mycorr_api::table::Column;
 use parquet::arrow::ArrowWriter;
+
+pub use import::Import;
 
 /// The server adds this to every stream. It is not one of the table's columns.
 const ROW_ID: &str = "_row_id";

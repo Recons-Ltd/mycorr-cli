@@ -1,6 +1,7 @@
 //! HTTP to one Mycorr host, with every failure turned into an [`ApiError`].
 
-use std::io::Read;
+use std::fs::File;
+use std::io::{Read, Seek};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
@@ -18,6 +19,8 @@ use crate::error::{ApiError, ErrorClass};
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// A longer wait than this is the caller's to decide on.
 const LONGEST_WAIT: Duration = Duration::from_secs(30);
+/// The server's load balancer ends any request after this.
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(3600);
 
 const NOTICE_HEADER: &str = "x-mycorr-cli-notice";
 const VERSION_HEADER: &str = "x-mycorr-server-version";
@@ -147,6 +150,30 @@ impl Client {
     ) -> Result<T, ApiError> {
         let url = self.url(url)?;
         self.send(|| self.post(&url).send_form(form.iter().copied()))
+    }
+
+    /// Sends a whole file, which may take longer than any other request.
+    ///
+    /// # Errors
+    /// As [`Self::get_json`]. A `network` error may come after the server has
+    /// acted on the file.
+    pub fn post_file<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        content_type: &str,
+        file: &File,
+    ) -> Result<T, ApiError> {
+        let url = self.url(path)?;
+        self.send(|| {
+            (&mut { file }).rewind()?;
+            self.post(&url)
+                .content_type(content_type)
+                .config()
+                .timeout_global(Some(UPLOAD_TIMEOUT))
+                .timeout_connect(Some(TIMEOUT))
+                .build()
+                .send(file)
+        })
     }
 
     /// The host as `https://name`, with no path.

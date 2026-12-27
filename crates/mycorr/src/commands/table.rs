@@ -5,11 +5,11 @@ use std::process::ExitCode;
 use clap::ValueEnum;
 use mycorr_api::error::{ApiError, ErrorClass};
 use mycorr_api::table;
-use mycorr_data::Format;
+use mycorr_data::{Format, Import as TableFile};
 use serde::Serialize;
 use tempfile::NamedTempFile;
 
-use crate::cli::{Export, ExportFormat, Table};
+use crate::cli::{Export, ExportFormat, Import, Table};
 use crate::commands::session::{self, Session};
 use crate::output;
 
@@ -22,9 +22,26 @@ struct Exported<'a> {
     rows: u64,
 }
 
+#[derive(Serialize)]
+struct Imported<'a> {
+    table_id: String,
+    model_id: &'a str,
+    name: String,
+    rows: u64,
+    warnings: Vec<Changed>,
+}
+
+/// A column whose values were changed to store them.
+#[derive(Serialize)]
+struct Changed {
+    column: String,
+    reason: String,
+}
+
 pub fn run(json: bool, table: &Table) -> ExitCode {
     session::run(json, |session| match table {
         Table::Export(args) => session.export(args),
+        Table::Import(args) => session.import(args),
     })
 }
 
@@ -95,6 +112,67 @@ impl Session {
         };
         Ok(output::emit(self.json, &result, |r| {
             format!("Saved {} rows of {} to {}", r.rows, r.name, r.path)
+        }))
+    }
+
+    fn import(&mut self, args: &Import) -> Result<ExitCode, ApiError> {
+        let is_id = |id: &str| id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        if !args.model.starts_with("mod-") || !is_id(&args.model) {
+            return Err(usage(
+                "invalid_model_id",
+                format!("`{}` is not a model id", args.model),
+                "a model id starts with `mod-`",
+            ));
+        }
+        let name = args
+            .name
+            .clone()
+            .or_else(|| Some(args.file.file_stem()?.to_string_lossy().into_owned()))
+            .unwrap_or_default();
+        let file = TableFile::open(&args.file, &args.key)?;
+
+        let client = self.signed_in(args.org.as_deref(), &args.host)?;
+        // A refused upload only learns why once it is all sent, so ask first.
+        let limits = table::check_upload(client, &args.model, &name, &args.key)
+            .map_err(session::explain_rejection)?;
+        let mut stream = tempfile::tempfile().map_err(|e| ApiError {
+            status: None,
+            code: "write_failed".into(),
+            message: format!("no temporary file could be made: {e}"),
+            hint: None,
+            class: ErrorClass::Other,
+        })?;
+        let rows = file
+            .write_stream(&mut stream, limits.max_bytes)
+            .map_err(|e| match e.code.as_str() {
+                "upload_too_large" if limits.limit_kind == "storage_quota" => ApiError {
+                    code: "storage_quota_exceeded".into(),
+                    message: "the table is larger than the storage your org has left".into(),
+                    hint: None,
+                    ..e
+                },
+                _ => e,
+            })?;
+        let created = table::upload(client, &args.model, &name, &args.key, &stream)
+            .map_err(session::explain_rejection)?;
+
+        let changed = created.warnings.into_iter().map(|w| Changed {
+            column: w.column_name,
+            reason: w.reason,
+        });
+        let result = Imported {
+            table_id: created.table_id,
+            model_id: &args.model,
+            name: created.name.unwrap_or(name),
+            rows,
+            warnings: changed.collect(),
+        };
+        Ok(output::emit(self.json, &result, |r| {
+            let mut text = format!("Imported {} rows into {} ({})", r.rows, r.name, r.table_id);
+            for w in &r.warnings {
+                text.push_str(&format!("\nChanged column {}: {}", w.column, w.reason));
+            }
+            text
         }))
     }
 }

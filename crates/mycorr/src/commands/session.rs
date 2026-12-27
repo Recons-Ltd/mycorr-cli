@@ -71,6 +71,16 @@ pub fn explain_rejection(e: ApiError) -> ApiError {
             "the server did not accept your login",
             "log in again with `mycorr auth login`",
         ),
+        _ if e.code == "insufficient_scope" => {
+            let hint = match env_token() {
+                Some(_) => "use a token with write access in MYCORR_TOKEN",
+                None => "log in again with `mycorr auth login --write`",
+            };
+            return ApiError {
+                hint: Some(hint.into()),
+                ..e
+            };
+        }
         _ => return e,
     };
     ApiError {

@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
 use std::io::Read;
 
 use serde::Deserialize;
 
-use crate::error::ApiError;
+use crate::error::{ApiError, ErrorClass};
 use crate::http::Client;
 
 /// What a table is called and how to read its stream, which names columns by
@@ -52,4 +53,89 @@ fn path(door: &str, table: &str, version: &str) -> String {
         .append_pair("scope", "read")
         .finish();
     format!("{door}?{query}")
+}
+
+/// What an upload into a model is held to right now.
+#[derive(Debug, Clone, Deserialize)]
+pub struct UploadLimits {
+    pub max_bytes: u64,
+    /// `storage_quota` when the org's remaining storage sets the limit.
+    #[serde(default)]
+    pub limit_kind: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Created {
+    pub table_id: String,
+    /// The name as stored. `None` from a server older than the field.
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub warnings: Vec<Warning>,
+}
+
+/// A column whose values the server changed to store them.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Warning {
+    pub column_name: String,
+    pub reason: String,
+}
+
+/// Asks whether an upload would be taken, sending and creating nothing.
+///
+/// # Errors
+/// When the server refuses or cannot be reached.
+pub fn check_upload(
+    client: &Client,
+    model: &str,
+    name: &str,
+    key: &[String],
+) -> Result<UploadLimits, ApiError> {
+    client.post_form(&upload_path(model, name, key, true), &[])
+}
+
+/// Creates a table in `model` from an uncompressed Arrow stream.
+///
+/// # Errors
+/// When the server refuses. `outcome_unknown` means the table may exist, so
+/// sending the file again could make a second one.
+pub fn upload(
+    client: &Client,
+    model: &str,
+    name: &str,
+    key: &[String],
+    stream: &File,
+) -> Result<Created, ApiError> {
+    client
+        .post_file(
+            &upload_path(model, name, key, false),
+            "application/vnd.apache.arrow.stream",
+            stream,
+        )
+        .map_err(|e| {
+            // A proxy's 5xx has no code of the server's own.
+            let is_from_proxy = e.class == ErrorClass::Retry && e.code.starts_with("http_");
+            if !is_from_proxy && !matches!(e.code.as_str(), "network" | "unexpected_response") {
+                return e;
+            }
+            ApiError {
+                code: "outcome_unknown".into(),
+                message: format!("the table may or may not have been created: {}", e.message),
+                hint: Some("look for the table in the model before you import it again".into()),
+                class: ErrorClass::Other,
+                ..e
+            }
+        })
+}
+
+fn upload_path(model: &str, name: &str, key: &[String], is_check: bool) -> String {
+    let mut query = url::form_urlencoded::Serializer::new(String::new());
+    query.append_pair("name", name);
+    if !key.is_empty() {
+        query.append_pair("pk", &key.join(","));
+    }
+    if is_check {
+        query.append_pair("dry_run", "true");
+    }
+    format!("/server/api/model/{model}/tables?{}", query.finish())
 }
