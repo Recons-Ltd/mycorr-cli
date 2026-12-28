@@ -45,6 +45,23 @@ pub struct ApiError {
     pub class: ErrorClass,
 }
 
+impl ApiError {
+    /// Whether the message is the server's own words, not made from its code.
+    #[must_use]
+    pub fn is_explained(&self) -> bool {
+        self.status
+            .is_some_and(|status| self.message != bare_message(status, &self.code))
+    }
+}
+
+/// What to say when the server gives a code or a status and no words.
+pub(crate) fn bare_message(status: u16, code: &str) -> String {
+    if code == format!("http_{status}") {
+        return format!("the server answered with status {status}");
+    }
+    format!("the server refused: {code}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

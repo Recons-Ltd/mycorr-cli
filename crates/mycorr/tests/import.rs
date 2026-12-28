@@ -7,8 +7,9 @@ use std::process::{Command, Output};
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use arrow_ipc::MetadataVersion;
 use arrow_ipc::reader::StreamReader;
-use arrow_ipc::writer::{FileWriter, StreamWriter};
+use arrow_ipc::writer::{FileWriter, IpcWriteOptions, StreamWriter};
 use parquet::arrow::ArrowWriter;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -135,7 +136,7 @@ fn a_parquet_file_becomes_a_table() {
 }
 
 #[test]
-fn both_arrow_layouts_are_read_whatever_the_file_is_called() {
+fn every_arrow_layout_is_read_whatever_the_file_is_called() {
     let s = Setup::ready();
     let rows = batch(vec![Some(1), Some(2)]);
     let file = File::create(s.dir.path().join("a.arrow")).unwrap();
@@ -146,7 +147,13 @@ fn both_arrow_layouts_are_read_whatever_the_file_is_called() {
     let mut w = StreamWriter::try_new(file, &rows.schema()).unwrap();
     w.write(&rows).unwrap();
     w.finish().unwrap();
-    for name in ["a.arrow", "b.data"] {
+    // Streams from before Arrow 0.15 start with a length and no marker.
+    let old = IpcWriteOptions::try_new(8, true, MetadataVersion::V4).unwrap();
+    let file = File::create(s.dir.path().join("old.arrow")).unwrap();
+    let mut w = StreamWriter::try_new_with_options(file, &rows.schema(), old).unwrap();
+    w.write(&rows).unwrap();
+    w.finish().unwrap();
+    for name in ["a.arrow", "b.data", "old.arrow"] {
         let out = s.import(&[name, "--model", "mod-1", "--name", "Big cities"]);
         assert_eq!(out.status.code(), Some(0), "{name}: {out:?}");
     }
@@ -160,6 +167,7 @@ fn both_arrow_layouts_are_read_whatever_the_file_is_called() {
 fn a_file_that_cannot_be_imported_is_refused_before_any_request() {
     let s = Setup::ready();
     std::fs::write(s.dir.path().join("a.csv"), "id,City\n1,Tunis\n").unwrap();
+    std::fs::write(s.dir.path().join("short.arrow"), [8, 0, 0, 0, 1, 2]).unwrap();
     for (args, code) in [
         (vec!["a.csv", "--model", "mod-1"], "unknown_format"),
         (vec!["none.parquet", "--model", "mod-1"], "unreadable_file"),
@@ -175,6 +183,12 @@ fn a_file_that_cannot_be_imported_is_refused_before_any_request() {
             vec!["cities.parquet", "--model", "mod-1", "--key", "id,Town"],
             "unknown_column",
         ),
+        // The server drops the space, so it could key another column.
+        (
+            vec!["cities.parquet", "--model", "mod-1", "--key", " id"],
+            "invalid_key",
+        ),
+        (vec!["short.arrow", "--model", "mod-1"], "unknown_format"),
     ] {
         let out = s.import(&args);
         assert_eq!(error(&out)["code"], code, "{args:?}");
@@ -230,10 +244,13 @@ fn a_file_over_the_limit_sends_no_rows() {
 
 /// A script retries exit 8, and a second upload would make a second table.
 #[test]
-fn a_lost_answer_is_not_reported_as_safe_to_retry() {
+fn a_failure_that_may_have_made_a_table_is_not_safe_to_retry() {
     for lost in [
         Response::new(201, CREATED).cut(),
         Response::new(504, "<html>timeout</html>"),
+        Response::new(504, r#"{"error":"gateway_timeout"}"#),
+        // Also what the server says when it lost touch part-way.
+        Response::new(500, r#"{"error":"create_failed"}"#),
     ] {
         let s = Setup::new(Response::new(200, LIMITS), lost);
         let out = s.import(&["cities.parquet", "--model", "mod-1"]);
@@ -241,9 +258,29 @@ fn a_lost_answer_is_not_reported_as_safe_to_retry() {
         assert_eq!(out.status.code(), Some(1), "{out:?}");
         assert_eq!(s.uploads().len(), 1);
     }
-    let failed = Response::new(500, r#"{"error":"create_failed"}"#);
-    let s = Setup::new(Response::new(200, LIMITS), failed);
+}
+
+#[test]
+fn a_failure_that_made_no_table_is_safe_to_retry() {
+    for code in ["lookup_failed", "add_to_model_failed"] {
+        let failed = Response::new(503, json!({ "error": code }).to_string());
+        let s = Setup::new(Response::new(200, LIMITS), failed);
+        let out = s.import(&["cities.parquet", "--model", "mod-1"]);
+        assert_eq!(error(&out)["code"], code);
+        assert_eq!(out.status.code(), Some(8));
+    }
+}
+
+#[test]
+fn the_servers_own_words_about_a_login_are_kept() {
+    let why = "this token is not bound to an organization";
+    let body = json!({"error": "org_bound_token_required", "error_description": why});
+    let s = Setup::new(
+        Response::new(401, body.to_string()),
+        Response::new(201, CREATED),
+    );
     let out = s.import(&["cities.parquet", "--model", "mod-1"]);
-    assert_eq!(error(&out)["code"], "create_failed");
-    assert_eq!(out.status.code(), Some(8));
+    assert_eq!(error(&out)["message"], why);
+    assert!(error(&out)["hint"].is_string());
+    assert_eq!(out.status.code(), Some(3));
 }

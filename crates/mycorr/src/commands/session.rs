@@ -84,7 +84,11 @@ pub fn explain_rejection(e: ApiError) -> ApiError {
         _ => return e,
     };
     ApiError {
-        message: message.into(),
+        message: if e.is_explained() {
+            e.message
+        } else {
+            message.into()
+        },
         hint: Some(hint.into()),
         ..e
     }
