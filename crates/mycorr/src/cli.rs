@@ -98,6 +98,10 @@ pub enum Table {
     )]
     Import(Import),
     /// Add the rows of a Parquet or Arrow file to a table that has a unique key.
+    ///
+    /// The first copy of each identical row is kept. Different rows sharing a
+    /// unique key stop the upload before any write. Existing table rows are
+    /// checked by the server when saving.
     #[command(
         after_help = "Examples:\n  mycorr table append tab-0199... sales.parquet --model mod-0199... --dry-run\n  mycorr table append tab-0199... sales.parquet --model mod-0199..."
     )]
@@ -164,8 +168,7 @@ pub struct Append {
     /// Check the file and say what would be added, without adding it.
     #[arg(long)]
     pub dry_run: bool,
-    /// Leave out this many rows from the start of the file, to go on after a
-    /// load that stopped.
+    /// Resume after this many original file rows, counting duplicates too.
     #[arg(long, value_name = "ROWS", default_value_t = 0)]
     pub skip: u64,
     /// An org's id or exact name. The default org when left out.

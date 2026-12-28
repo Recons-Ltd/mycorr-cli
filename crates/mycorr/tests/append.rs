@@ -236,11 +236,6 @@ fn what_the_file_shows_is_refused_before_any_row_is_sent() {
             "key_not_in_file",
         ),
         (key.clone(), &stray, "unknown_column"),
-        (
-            key.clone(),
-            &cities([Some(1), Some(1)], "Paris"),
-            "key_not_unique",
-        ),
         (key, &cities([Some(1), None], "Paris"), "missing_value"),
         // Another key may have empty cells, but then a row sent twice is added twice.
         (
@@ -371,6 +366,138 @@ fn equivalent_typed_keys_are_refused_before_the_first_save() {
         let out = s.append(&[]);
         assert_eq!(error(&out)["code"], "key_not_unique", "{kind}: {out:?}");
         assert!(s.saves().is_empty(), "{kind}");
+    }
+}
+
+#[test]
+fn a_bad_file_needs_no_server_request() {
+    let s = Setup::keyed(&cities([Some(1)], "Paris"), saved);
+    std::fs::write(s.dir.path().join("cities.parquet"), b"not a table").unwrap();
+    assert_eq!(error(&s.append(&[]))["code"], "unknown_format");
+    assert!(s.server.requests().is_empty());
+}
+
+#[test]
+fn a_resume_with_only_duplicates_left_sends_nothing() {
+    let s = Setup::keyed(&cities([Some(1); 3], "Paris"), saved);
+    let out = s.append(&["--skip", "1"]);
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["rows"], 0);
+    assert_eq!(report["saves"], 0);
+    assert_eq!(report["duplicates_skipped"], 2);
+    assert!(s.saves().is_empty());
+}
+
+#[test]
+fn identical_rows_are_skipped_across_batches_and_resume_uses_file_positions() {
+    let ids = (10..1010).chain([10, 11, 1010, 1010]).map(Some);
+    let s = Setup::keyed(&cities(ids, "Paris"), saved);
+    let preview = s.append(&["--dry-run"]);
+    let report: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(report["rows"], 1001);
+    assert_eq!(report["duplicates_skipped"], 3);
+    assert!(s.saves().is_empty());
+    let out = s.append(&["--skip", "1000"]);
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["rows"], 1);
+    assert_eq!(report["duplicates_skipped"], 3);
+    assert_eq!(s.sent_ids(), [1010]);
+}
+
+#[test]
+fn repeating_a_key_with_different_values_stops_the_upload() {
+    let ids: ArrayRef = Arc::new(Int64Array::from(vec![1, 1, 1]));
+    let cities: ArrayRef = Arc::new(StringArray::from(vec!["Paris", "Paris", "Oslo"]));
+    let batch = RecordBatch::try_from_iter([("id", ids), ("City", cities)]).unwrap();
+    let s = Setup::keyed(&batch, saved);
+    assert_eq!(error(&s.append(&[]))["code"], "key_not_unique");
+    assert!(s.saves().is_empty());
+}
+
+#[test]
+fn a_retry_skips_source_rows_including_duplicates_in_the_first_save() {
+    let batch = cities([1, 1, 3, 4].map(Some), &"x".repeat(600_000));
+    let s = Setup::keyed(&batch, |before| match before {
+        1 => Response::new(500, "{}"),
+        _ => saved(before),
+    });
+    let preview: Value = serde_json::from_slice(&s.append(&["--dry-run"]).stdout).unwrap();
+    assert_eq!(preview["saves"], 2);
+    assert_eq!(preview["rows"], 3);
+    let e = error(&s.append(&[]));
+    assert!(e["hint"].as_str().unwrap().contains("--skip 3"), "{e}");
+    assert_eq!(ids(&s.saves()[0]), [1, 3]);
+    assert!(s.append(&["--skip", "3"]).status.success());
+    assert_eq!(ids(&s.saves()[2]), [4]);
+}
+
+#[test]
+fn a_bad_cell_in_a_later_save_prevents_every_write() {
+    for (kind, good, bad) in [
+        ("Int32", "1", "2147483648"),
+        ("UInt64", "0", "-1"),
+        ("Int64", "-1", "1.5"),
+        ("Float32", "0.1", "12.3456789"),
+        ("Float64", "1e6", "NaN"),
+        ("Decimal", "1e-7", "1e38"),
+        ("Boolean", " Correct ", "maybe"),
+        ("UUID", "0199a1b2-c3d4-7e5f-8a6b-000000000001", "xyz"),
+        ("Date", "2026-02-28", "not a date"),
+        ("Timestamp [s]", "0", "not a time"),
+        ("Duration", "1h30m", "10xyz"),
+        ("JSON", r#"{"a":1}"#, "{"),
+        ("List<String>", r#"["a"]"#, r#"["a", null]"#),
+    ] {
+        let schema = json!({
+            "name":"T", "active_rows":0,
+            "columns":{"id":{"name":"id","data_type":"Int64"},
+                       "v":{"name":"Value","data_type":kind},
+                       "s":{"name":"Notes","data_type":"String"}},
+            "unique_keys":[{"columns":["id"]}],
+        });
+        let ids: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
+        let values: ArrayRef = Arc::new(StringArray::from(vec![good, good, bad]));
+        let note = "x".repeat(800_000);
+        let notes: ArrayRef = Arc::new(StringArray::from(vec![note.as_str(); 3]));
+        let batch =
+            RecordBatch::try_from_iter([("id", ids), ("Value", values), ("Notes", notes)]).unwrap();
+        let s = Setup::new(schema.to_string(), &batch, saved);
+        let out = s.append(&[]);
+        assert!(!out.status.success(), "{kind}");
+        let e = error(&out);
+        assert_eq!(e["code"], "invalid_value", "{kind}: {e}");
+        assert!(
+            e["message"].as_str().unwrap().contains("row 3"),
+            "{kind}: {e}"
+        );
+        assert!(s.saves().is_empty(), "{kind}");
+    }
+}
+
+#[test]
+fn a_required_list_cannot_be_cleared_by_text() {
+    let schema = json!({
+        "name":"T", "active_rows":0,
+        "columns":{"id":{"name":"id","data_type":"Int64"},
+                   "city":{"name":"City","data_type":"List<String>", "is_nullable":false}},
+        "unique_keys":[{"columns":["id"]}],
+    });
+    let s = Setup::new(schema.to_string(), &cities([Some(1)], "[ ]"), saved);
+    assert_eq!(error(&s.append(&[]))["code"], "missing_value");
+    assert!(s.saves().is_empty());
+}
+
+#[test]
+fn protected_cells_are_never_sent_as_plain_text() {
+    for kind in ["Attachment", "Citation"] {
+        let mut schema: Value = serde_json::from_str(&info(
+            &json!([{"columns":["col-0199a1b2-c3d4-7e5f-8a6b-000000000001"]}]),
+        ))
+        .unwrap();
+        schema["columns"]["col-0199a1b2-c3d4-7e5f-8a6b-000000000002"]["data_type"] = json!(kind);
+        let s = Setup::new(schema.to_string(), &cities([Some(1)], "file"), saved);
+        assert_eq!(error(&s.append(&["--dry-run"]))["code"], "unsupported_type");
+        assert!(s.saves().is_empty());
     }
 }
 

@@ -46,6 +46,8 @@ struct Appended<'a> {
     dry_run: bool,
     rows: u64,
     saves: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duplicates_skipped: Option<u64>,
     /// The table's columns that the file does not have.
     not_in_file: Vec<String>,
 }
@@ -187,18 +189,12 @@ impl Session {
         check_table_id(&args.table)?;
         check_model_id(&args.model)?;
         let json = self.json;
+        let file = Rows::open(&args.file)?;
         let client = self.signed_in(args.org.as_deref(), &args.host)?;
         let info =
             table::info(client, &args.table, "latest").map_err(session::explain_rejection)?;
-        let file = Rows::open(&args.file, &info)?;
-        // The whole file is read before any row is sent, so that what is wrong
-        // with it does not stop the load half way.
-        let (mut done, mut saves) = (args.skip, 0);
-        let total = file.send(args.skip, |rows| {
-            done += rows.len() as u64;
-            saves += 1;
-            Ok(())
-        })?;
+        let prepared = file.prepare(&info, args.skip)?;
+        let total = prepared.total;
         if args.skip > total {
             return Err(usage(
                 "skip_too_large",
@@ -207,19 +203,25 @@ impl Session {
             ));
         }
         if !args.dry_run {
-            let is_long = saves > 1;
-            (done, saves) = (args.skip, 0);
-            file.send(args.skip, |rows| {
-                let next = done + rows.len() as u64;
+            let mut done = args.skip;
+            prepared.send(|rows, next| {
                 table::append(client, &args.model, &args.table, rows).map_err(|e| {
-                    stopped(session::explain_refused_write(e), args.skip, done, next)
+                    stopped(
+                        session::explain_refused_write(e),
+                        args.skip,
+                        done,
+                        next,
+                        prepared.duplicates > 0,
+                    )
                 })?;
-                if is_long {
-                    let text = format!("added rows {} to {next} of {total}", done + 1);
+                if prepared.saves > 1 {
+                    let text = format!(
+                        "added {} rows through file row {next} of {total}",
+                        rows.len()
+                    );
                     output::notice(json, &text);
                 }
                 done = next;
-                saves += 1;
                 Ok(())
             })?;
         }
@@ -228,13 +230,17 @@ impl Session {
             model_id: &args.model,
             name: info.name,
             dry_run: args.dry_run,
-            rows: done - args.skip,
-            saves,
-            not_in_file: file.not_in_file,
+            rows: total - args.skip - prepared.duplicates,
+            saves: prepared.saves,
+            duplicates_skipped: (prepared.duplicates > 0).then_some(prepared.duplicates),
+            not_in_file: prepared.not_in_file,
         };
         Ok(output::emit(json, &result, |r| {
             let verb = if r.dry_run { "Would add" } else { "Added" };
             let mut text = format!("{verb} {} rows to {} in {} saves", r.rows, r.name, r.saves);
+            if let Some(count) = r.duplicates_skipped {
+                text.push_str(&format!("\nIdentical rows skipped: {count}"));
+            }
             if !r.not_in_file.is_empty() {
                 text.push_str(&format!("\nNot in the file: {}", r.not_in_file.join(", ")));
             }
@@ -262,24 +268,29 @@ impl Session {
 
 /// Says how far a load that began after `skip` rows got, when the save of the
 /// rows after `done`, up to `next`, failed.
-fn stopped(e: ApiError, skip: u64, done: u64, next: u64) -> ApiError {
+fn stopped(e: ApiError, skip: u64, done: u64, next: u64, deduplicated: bool) -> ApiError {
     let first = done + 1;
+    let rows = if deduplicated {
+        "distinct rows"
+    } else {
+        "rows"
+    };
     let (state, hint) = match e.code.as_str() {
         "outcome_unknown" => (
-            format!("rows {first} to {next} may or may not be in"),
+            format!("{rows} {first} to {next} may or may not be in"),
             format!(
                 "run it again with --skip {done}. If those rows are in, the table's key refuses \
                  them, and --skip {next} goes on after them"
             ),
         ),
         _ if done > skip => (
-            format!("rows {} to {done} were added", skip + 1),
+            format!("{rows} {} to {done} were added", skip + 1),
             format!("once that is solved, go on with --skip {done}"),
         ),
         "unique_violation" => (
             "no row was added".into(),
             format!(
-                "if an earlier run added all of rows {first} to {next}, go past them with \
+                "if an earlier run added all of {rows} {first} to {next}, go past them with \
                  --skip {next}"
             ),
         ),
