@@ -66,10 +66,24 @@ impl Setup {
         rows: &RecordBatch,
         save: impl Fn(usize) -> Response + Send + Sync + 'static,
     ) -> Self {
+        Self::with_limit(info, rows, save, None)
+    }
+
+    fn with_limit(
+        info: String,
+        rows: &RecordBatch,
+        save: impl Fn(usize) -> Response + Send + Sync + 'static,
+        limit: Option<usize>,
+    ) -> Self {
+        let mut identity = json!({"scope":"write","token":{"expires_at": 2000000000}});
+        if let Some(bytes) = limit {
+            identity["max_write_body_bytes"] = json!(bytes);
+        }
         let saves = AtomicUsize::new(0);
-        let server = TestServer::start(move |r| match r.path.starts_with("/data/tableinfo") {
-            true => Response::new(200, info.clone()),
-            false => save(saves.fetch_add(1, Ordering::SeqCst)),
+        let server = TestServer::start(move |r| match r.path.as_str() {
+            "/server/api/whoami" => Response::new(200, identity.to_string()),
+            path if path.starts_with("/data/tableinfo") => Response::new(200, info.clone()),
+            _ => save(saves.fetch_add(1, Ordering::SeqCst)),
         });
         let dir = tempfile::tempdir().unwrap();
         parquet(&dir.path().join("cities.parquet"), rows);
@@ -192,8 +206,46 @@ fn a_long_file_takes_few_saves_the_server_accepts_with_every_row_once() {
     assert!(s.sent_ids().into_iter().eq(10..10_010));
 }
 
-/// The server checks the key in a request of its own, about 110 bytes a row
-/// here, and refuses the save when that passes 2 MiB.
+#[test]
+fn append_plans_against_the_host_limit_including_dry_runs() {
+    for (mib, saves) in [(2, 4), (4, 2), (10, 1)] {
+        let limit = mib * 1024 * 1024;
+        let s = Setup::with_limit(info(&json!([])), &long_file(), saved, Some(limit));
+        let dry = s.append(&["--dry-run"]);
+        let summary: Value = serde_json::from_slice(&dry.stdout).unwrap();
+        assert_eq!(summary["saves"], saves);
+        assert!(s.saves().is_empty());
+        let out = s.append(&[]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(s.saves().len(), saves);
+        assert!(s.saves().iter().all(|r| r.body.len() <= limit));
+        assert!(s.sent_ids().into_iter().eq(10..10_010));
+    }
+}
+
+#[test]
+fn a_roll_back_does_not_replay_a_refused_batch() {
+    let s = Setup::with_limit(
+        info(&json!([])),
+        &long_file(),
+        |i| {
+            if i == 0 {
+                saved(i)
+            } else {
+                Response::new(413, "too large")
+            }
+        },
+        Some(4 * 1024 * 1024),
+    );
+    let out = s.append(&[]);
+    assert_eq!(out.status.code(), Some(7), "{out:?}");
+    let sent = s.saves();
+    assert_eq!(sent.len(), 2);
+    let resume = format!("--skip {}", ids(&sent[0]).len());
+    assert!(error(&out).to_string().contains(&resume));
+}
+
+/// Older servers also cap their internal key check at 2 MiB.
 #[test]
 fn short_rows_leave_room_for_the_servers_key_check() {
     let column: ArrayRef = Arc::new(Int64Array::from_iter_values(100_000..160_000));
@@ -592,6 +644,12 @@ fn a_file_replaced_during_the_load_does_not_change_it() {
     let saves = AtomicUsize::new(0);
     let target = path.clone();
     let server = TestServer::start(move |r| {
+        if r.path == "/server/api/whoami" {
+            return Response::new(
+                200,
+                r#"{"scope":"write","token":{"expires_at":2000000000}}"#,
+            );
+        }
         if r.path.starts_with("/data/tableinfo") {
             return Response::new(200, key.clone());
         }

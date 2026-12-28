@@ -141,9 +141,15 @@ impl Client {
         // `send_json` would indent it, and the server counts every byte.
         let body = serde_json::to_vec(body).expect("a request body always serializes");
         self.send(|| {
-            self.post(&url)
-                .content_type("application/json")
-                .send(&body[..])
+            let mut request = self.post(&url).content_type("application/json");
+            if body.len() > 2 * 1024 * 1024 && url.path().ends_with("/write") {
+                request = request
+                    .config()
+                    .timeout_connect(Some(TIMEOUT))
+                    .timeout_global(Some(Duration::from_secs(300)))
+                    .build();
+            }
+            request.send(&body[..])
         })
     }
 

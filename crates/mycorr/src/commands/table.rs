@@ -193,7 +193,8 @@ impl Session {
         let client = self.signed_in(args.org.as_deref(), &args.host)?;
         let info =
             table::info(client, &args.table, "latest").map_err(session::explain_rejection)?;
-        let prepared = file.prepare(&info, args.skip)?;
+        let host = mycorr_api::whoami::fetch(client).map_err(session::explain_rejection)?;
+        let prepared = file.prepare(&info, args.skip, host.max_write_body_bytes)?;
         let total = prepared.total;
         if args.skip > total {
             return Err(usage(

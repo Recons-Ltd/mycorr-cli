@@ -25,10 +25,7 @@ use sha2::{Digest, Sha256};
 
 use crate::import::{open, refused, unreadable, unwritten};
 
-/// What the rows of one save come to. The server takes 2 MiB, but the same
-/// rows are longer inside it: 1.7 MiB sent has been refused there, after 1.6
-/// was fine.
-const SAVE_BYTES: usize = 1536 * 1024;
+const MIB: usize = 1024 * 1024;
 /// How much longer a row can be in the server's check of the key, for each of
 /// the key's columns.
 const KEY_BYTES: usize = 40;
@@ -84,7 +81,15 @@ impl Append {
     ///
     /// # Errors
     /// When the file does not match the table or a cell or key breaks a rule.
-    pub fn prepare(&self, info: &TableInfo, skip: u64) -> Result<Prepared<'_>, ApiError> {
+    pub fn prepare(
+        &self,
+        info: &TableInfo,
+        skip: u64,
+        max_write_bytes: Option<usize>,
+    ) -> Result<Prepared<'_>, ApiError> {
+        // Keep the legacy 1.5 MiB budget on older hosts and leave room for the envelope.
+        let limit = max_write_bytes.unwrap_or(2 * MIB).min(10 * MIB);
+        let save_bytes = limit.saturating_sub(MIB / 2);
         let schema = &self.schema;
         // A key with a soft-deleted column is paused on the server.
         let live = info.unique_keys.iter().filter(|key| {
@@ -162,15 +167,21 @@ impl Append {
                 return Ok(());
             }
             let size = encoded.len() + 1 + KEY_BYTES * key_columns;
-            if size > SAVE_BYTES {
+            // Sparse rows still allocate server-side row ids, defaults and commit state.
+            let size = if limit > 2 * MIB {
+                size.max(save_bytes.div_ceil(20_000))
+            } else {
+                size
+            };
+            if size > save_bytes {
                 return Err(refused(
                     "row_too_large",
-                    format!("row {number} is larger than the 1.5 MB a row may take"),
+                    format!("row {number} exceeds the batch budget of {save_bytes} bytes"),
                     None,
                     ErrorClass::Limit,
                 ));
             }
-            if bytes + size > SAVE_BYTES {
+            if bytes + size > save_bytes {
                 plan[last] = Action::Save;
                 saves += 1;
                 bytes = 0;
@@ -736,7 +747,7 @@ mod tests {
         let info: TableInfo = serde_json::from_value(info).unwrap();
         write(vec![1, 2, 3]);
         let rows = Append::open(&path).unwrap();
-        let prepared = rows.prepare(&info, 0).unwrap();
+        let prepared = rows.prepare(&info, 0, None).unwrap();
         assert_eq!(prepared.total, 3);
         write(vec![9]);
         let mut sent = 0;
