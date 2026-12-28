@@ -3,7 +3,7 @@ use std::fs::File;
 use std::io::Read;
 
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::error::{ApiError, ErrorClass};
 use crate::http::Client;
@@ -15,6 +15,15 @@ pub struct TableInfo {
     pub name: String,
     pub active_rows: u64,
     pub columns: HashMap<String, Column>,
+    #[serde(default)]
+    pub unique_keys: Vec<UniqueKey>,
+}
+
+/// Columns, by id, that no two rows share all the values of. A row with an
+/// empty cell in one of them is not held to it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct UniqueKey {
+    pub columns: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -124,10 +133,7 @@ pub fn upload(
             stream,
         )
         .map_err(|e| {
-            let code = e.code.as_str();
-            let is_unclear = matches!(code, "network" | "unexpected_response")
-                || e.status.is_some_and(|s| s >= 500) && !MADE_NO_TABLE.contains(&code);
-            if !is_unclear {
+            if !is_unclear(&e) || MADE_NO_TABLE.contains(&e.code.as_str()) {
                 return e;
             }
             ApiError {
@@ -140,21 +146,45 @@ pub fn upload(
         })
 }
 
+/// Whether a request that failed this way may have been carried out.
+fn is_unclear(e: &ApiError) -> bool {
+    matches!(e.code.as_str(), "network" | "unexpected_response")
+        || e.status.is_some_and(|s| s >= 500)
+}
+
+/// Adds rows in one save: all of them or none. Each is `{"cells": {id: value}}`.
+///
+/// # Errors
+/// When the server refuses. `outcome_unknown` means the rows may be in.
+pub fn append(client: &Client, model: &str, table: &str, rows: &[Value]) -> Result<(), ApiError> {
+    let operation = json!({ "op": "commit_rows", "add": rows });
+    write(client, model, table, &operation).map_err(|e| match is_unclear(&e) {
+        true => ApiError {
+            code: "outcome_unknown".into(),
+            class: ErrorClass::Other,
+            ..e
+        },
+        false => e,
+    })
+}
+
 /// Moves a table to the trash. One that is already there is refused.
 ///
 /// # Errors
 /// When the server refuses, cannot be reached or does not name the table back.
 pub fn delete(client: &Client, model: &str, table: &str) -> Result<(), ApiError> {
+    let operation = json!({ "op": "delete_table", "hard": false });
+    write(client, model, table, &operation)
+}
+
+fn write(client: &Client, model: &str, table: &str, operation: &Value) -> Result<(), ApiError> {
     #[derive(Deserialize)]
     struct Written {
         table_id: String,
     }
     let written: Written = client.post_json(
         &format!("/server/api/model/{model}/write"),
-        &json!({
-            "table": table,
-            "operations": [{ "op": "delete_table", "hard": false }],
-        }),
+        &json!({ "table": table, "operations": [operation] }),
     )?;
     if written.table_id == table {
         return Ok(());
@@ -166,7 +196,7 @@ pub fn delete(client: &Client, model: &str, table: &str) -> Result<(), ApiError>
             "the server answered about `{}`, not `{table}`",
             written.table_id
         ),
-        hint: Some("look in the model to see whether the table is still there".into()),
+        hint: Some("look at the table to see whether it changed".into()),
         class: ErrorClass::Other,
     })
 }

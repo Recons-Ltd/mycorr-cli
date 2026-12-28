@@ -1084,6 +1084,7 @@ name = "mycorr-data"
 version = "0.0.1"
 dependencies = [
  "arrow-array",
+ "arrow-buffer",
  "arrow-cast",
  "arrow-csv",
  "arrow-ipc",

@@ -32,37 +32,12 @@ pub struct Import {
 }
 
 impl Import {
-    /// Opens a Parquet file or either Arrow layout, told apart by content.
+    /// Opens a Parquet or Arrow file.
     ///
     /// # Errors
     /// When the file cannot be read, is another kind, or lacks a `key` column.
     pub fn open(path: &Path, key: &[String]) -> Result<Self, ApiError> {
-        let mut file = File::open(path).map_err(unreadable)?;
-        let mut start = Vec::new();
-        (&file)
-            .take(6)
-            .read_to_end(&mut start)
-            .map_err(unreadable)?;
-        file.rewind().map_err(unreadable)?;
-        let unknown = || {
-            refused(
-                "unknown_format",
-                format!("`{}` is not a Parquet or Arrow file", path.display()),
-                Some("save it as Parquet first"),
-                ErrorClass::Usage,
-            )
-        };
-        let batches: Box<dyn RecordBatchReader> = if start.starts_with(b"PAR1") {
-            Box::new(ParquetRecordBatchReader::try_new(file, BATCH_ROWS).map_err(unreadable)?)
-        } else if start == b"ARROW1" {
-            Box::new(FileReader::try_new_buffered(file, None).map_err(unreadable)?)
-        } else if start.starts_with(&[0xff; 4]) {
-            Box::new(StreamReader::try_new_buffered(file, None).map_err(unreadable)?)
-        } else if is_old_stream(&start) {
-            Box::new(StreamReader::try_new_buffered(file, None).map_err(|_| unknown())?)
-        } else {
-            return Err(unknown());
-        };
+        let batches = open(path)?;
         let schema = batches.schema();
         let key = key
             .iter()
@@ -112,6 +87,36 @@ impl Import {
         check.finish()?;
         Ok(rows)
     }
+}
+
+/// The rows of a Parquet file or either Arrow layout, told apart by content.
+pub(crate) fn open(path: &Path) -> Result<Box<dyn RecordBatchReader>, ApiError> {
+    let mut file = File::open(path).map_err(unreadable)?;
+    let mut start = Vec::new();
+    (&file)
+        .take(6)
+        .read_to_end(&mut start)
+        .map_err(unreadable)?;
+    file.rewind().map_err(unreadable)?;
+    let unknown = || {
+        refused(
+            "unknown_format",
+            format!("`{}` is not a Parquet or Arrow file", path.display()),
+            Some("save it as Parquet first"),
+            ErrorClass::Usage,
+        )
+    };
+    Ok(if start.starts_with(b"PAR1") {
+        Box::new(ParquetRecordBatchReader::try_new(file, BATCH_ROWS).map_err(unreadable)?)
+    } else if start == b"ARROW1" {
+        Box::new(FileReader::try_new_buffered(file, None).map_err(unreadable)?)
+    } else if start.starts_with(&[0xff; 4]) {
+        Box::new(StreamReader::try_new_buffered(file, None).map_err(unreadable)?)
+    } else if is_old_stream(&start) {
+        Box::new(StreamReader::try_new_buffered(file, None).map_err(|_| unknown())?)
+    } else {
+        return Err(unknown());
+    })
 }
 
 fn within(out: &mut impl Seek, max_bytes: u64) -> Result<(), ApiError> {
@@ -209,7 +214,7 @@ fn sent_size(piece: &RecordBatch) -> Result<u64, ArrowError> {
 
 /// Finds what the server would refuse in a key, before the upload. The server
 /// still decides: this compares values as the file has them.
-struct KeyCheck {
+pub(crate) struct KeyCheck {
     key: Vec<(String, usize)>,
     /// `None` without a key, or when its types have no order to compare by.
     converter: Option<RowConverter>,
@@ -220,7 +225,7 @@ struct KeyCheck {
 }
 
 impl KeyCheck {
-    fn new(key: Vec<(String, usize)>, batches: &impl RecordBatchReader) -> Self {
+    pub(crate) fn new(key: Vec<(String, usize)>, batches: &impl RecordBatchReader) -> Self {
         let schema = batches.schema();
         let fields: Vec<_> = key
             .iter()
@@ -237,7 +242,7 @@ impl KeyCheck {
         }
     }
 
-    fn add(&mut self, batch: &RecordBatch) -> Result<(), ApiError> {
+    pub(crate) fn add(&mut self, batch: &RecordBatch) -> Result<(), ApiError> {
         let columns: Vec<_> = self
             .key
             .iter()
@@ -269,7 +274,7 @@ impl KeyCheck {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<(), ApiError> {
+    pub(crate) fn finish(mut self) -> Result<(), ApiError> {
         self.prints.sort_unstable();
         let all = self.prints.len();
         self.prints.dedup();
@@ -322,7 +327,7 @@ fn longest_cell(array: &dyn Array) -> usize {
     }
 }
 
-fn unreadable(why: impl Into<ArrowError>) -> ApiError {
+pub(crate) fn unreadable(why: impl Into<ArrowError>) -> ApiError {
     let why = why.into().to_string();
     // How both readers name a compression this build leaves out.
     let is_compression = why.contains("feature");
@@ -343,7 +348,12 @@ fn unwritten(why: impl std::fmt::Display) -> ApiError {
     )
 }
 
-fn refused(code: &str, message: String, hint: Option<&str>, class: ErrorClass) -> ApiError {
+pub(crate) fn refused(
+    code: &str,
+    message: String,
+    hint: Option<&str>,
+    class: ErrorClass,
+) -> ApiError {
     ApiError {
         status: None,
         code: code.into(),

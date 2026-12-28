@@ -1,0 +1,332 @@
+//! Drives `mycorr table append` against a local server.
+#![expect(clippy::unwrap_used, reason = "a panic is how a test helper fails")]
+
+use std::fs::File;
+use std::path::Path;
+use std::process::{Command, Output};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use parquet::arrow::ArrowWriter;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use test_server::{Request, Response, TestServer};
+
+const TABLE: &str = "tab-0199a1b2-c3d4-7e5f-8a6b-000000000001";
+const MODEL: &str = "mod-0199a1b2-c3d4-7e5f-8a6b-000000000001";
+const SAVED: &str =
+    r#"{"table_id":"tab-0199a1b2-c3d4-7e5f-8a6b-000000000001","version":7,"refs":{}}"#;
+
+fn info(keys: &Value) -> String {
+    json!({
+        "name": "Cities",
+        "active_rows": 5,
+        "columns": {
+            "col-0199a1b2-c3d4-7e5f-8a6b-000000000001": { "name": "id", "data_type": "Int64", "is_nullable": false },
+            "col-0199a1b2-c3d4-7e5f-8a6b-000000000002": { "name": "City", "data_type": "String", "is_nullable": true },
+            "col-0199a1b2-c3d4-7e5f-8a6b-000000000003": { "name": "Notes", "data_type": "String", "is_nullable": true },
+        },
+        "unique_keys": keys,
+    })
+    .to_string()
+}
+
+fn cities(ids: impl IntoIterator<Item = Option<i64>>, city: &str) -> RecordBatch {
+    let ids: ArrayRef = Arc::new(Int64Array::from_iter(ids));
+    let cities = ids
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap()
+        .iter()
+        .map(|id| id.filter(|id| *id != 2).map(|_| city));
+    let cities: ArrayRef = Arc::new(StringArray::from_iter(cities));
+    RecordBatch::try_from_iter_with_nullable([("id", ids, true), ("City", cities, true)]).unwrap()
+}
+
+fn parquet(path: &Path, batch: &RecordBatch) {
+    let mut w = ArrowWriter::try_new(File::create(path).unwrap(), batch.schema(), None).unwrap();
+    w.write(batch).unwrap();
+    w.close().unwrap();
+}
+
+struct Setup {
+    server: TestServer,
+    dir: TempDir,
+}
+
+impl Setup {
+    /// `save` answers each write, given how many came before it.
+    fn new(
+        info: String,
+        rows: &RecordBatch,
+        save: impl Fn(usize) -> Response + Send + Sync + 'static,
+    ) -> Self {
+        let saves = AtomicUsize::new(0);
+        let server = TestServer::start(move |r| match r.path.starts_with("/data/tableinfo") {
+            true => Response::new(200, info.clone()),
+            false => save(saves.fetch_add(1, Ordering::SeqCst)),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        parquet(&dir.path().join("cities.parquet"), rows);
+        Self { server, dir }
+    }
+
+    fn keyed(rows: &RecordBatch, save: impl Fn(usize) -> Response + Send + Sync + 'static) -> Self {
+        Self::new(
+            info(
+                &json!([{ "columns": ["col-0199a1b2-c3d4-7e5f-8a6b-000000000001"], "primary": true }]),
+            ),
+            rows,
+            save,
+        )
+    }
+
+    fn append(&self, args: &[&str]) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_mycorr"));
+        for (name, _) in std::env::vars().filter(|(n, _)| n.starts_with("MYCORR_")) {
+            command.env_remove(name);
+        }
+        command
+            .current_dir(self.dir.path())
+            .args(["table", "append", "--json", TABLE, "cities.parquet"])
+            .args(["--model", MODEL])
+            .args(args)
+            .env("MYCORR_HOST", self.server.url())
+            .env("MYCORR_TOKEN", "SECRET-env")
+            .output()
+            .unwrap()
+    }
+
+    fn saves(&self) -> Vec<Request> {
+        let requests = self.server.requests().into_iter();
+        requests.filter(|r| r.method == "POST").collect()
+    }
+
+    /// The ids sent, in order, over all saves.
+    fn sent_ids(&self) -> Vec<i64> {
+        self.saves().iter().flat_map(ids).collect()
+    }
+}
+
+fn rows(save: &Request) -> Vec<Value> {
+    let body: Value = serde_json::from_str(&save.body).unwrap();
+    body["operations"][0]["add"].as_array().unwrap().clone()
+}
+
+fn ids(save: &Request) -> Vec<i64> {
+    let id = |row: &Value| {
+        row["cells"]["col-0199a1b2-c3d4-7e5f-8a6b-000000000001"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    rows(save).iter().map(id).collect()
+}
+
+fn error(out: &Output) -> Value {
+    let text = String::from_utf8(out.stderr.clone()).unwrap();
+    let line: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    line["error"].clone()
+}
+
+fn saved(_: usize) -> Response {
+    Response::new(200, SAVED)
+}
+
+/// About 5 MB as sent, so it takes several saves.
+fn long_file() -> RecordBatch {
+    cities((0..10_000).map(|i| Some(i + 10)), &"x".repeat(450))
+}
+
+#[test]
+fn rows_are_added_by_column_name() {
+    let s = Setup::keyed(&cities([Some(1), Some(2)], "Paris"), saved);
+    let out = s.append(&[]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        value,
+        json!({
+            "table_id": TABLE, "model_id": MODEL, "name": "Cities", "dry_run": false,
+            "rows": 2, "saves": 1, "left_empty": ["Notes"],
+        })
+    );
+
+    let saves = s.saves();
+    assert_eq!(saves.len(), 1);
+    assert_eq!(
+        saves[0].path,
+        format!("/server/api/model/{MODEL}/write"),
+        "the write door"
+    );
+    assert_eq!(saves[0].headers["content-type"], "application/json");
+    let body: Value = serde_json::from_str(&saves[0].body).unwrap();
+    assert_eq!(
+        body,
+        json!({ "table": TABLE, "operations": [{ "op": "commit_rows", "add": [
+            { "cells": { "col-0199a1b2-c3d4-7e5f-8a6b-000000000001": "1", "col-0199a1b2-c3d4-7e5f-8a6b-000000000002": "Paris" } },
+            { "cells": { "col-0199a1b2-c3d4-7e5f-8a6b-000000000001": "2" } },
+        ]}]})
+    );
+    assert_eq!(
+        body.to_string().len(),
+        saves[0].body.len(),
+        "no space is spent on layout"
+    );
+}
+
+#[test]
+fn a_long_file_takes_few_saves_the_server_accepts_with_every_row_once() {
+    let s = Setup::keyed(&long_file(), saved);
+    let out = s.append(&[]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let sizes: Vec<_> = s.saves().iter().map(|r| r.body.len()).collect();
+    assert_eq!(sizes.len(), 4, "{sizes:?}");
+    assert!(sizes.iter().all(|s| *s < 1_600_000), "{sizes:?}");
+    assert!(s.sent_ids().into_iter().eq(10..10_010));
+}
+
+/// The server checks the key in a request of its own, about 110 bytes a row
+/// here, and refuses the save when that passes 2 MiB.
+#[test]
+fn short_rows_leave_room_for_the_servers_key_check() {
+    let column: ArrayRef = Arc::new(Int64Array::from_iter_values(100_000..160_000));
+    let rows = RecordBatch::try_from_iter([("id", column)]).unwrap();
+    let s = Setup::keyed(&rows, saved);
+    let out = s.append(&[]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let most = s.saves().iter().map(|r| ids(r).len()).max().unwrap();
+    assert!((10_000..18_000).contains(&most), "{most}");
+}
+
+#[test]
+fn a_dry_run_sends_no_rows() {
+    let s = Setup::keyed(&long_file(), saved);
+    let out = s.append(&["--dry-run"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        (&value["dry_run"], &value["rows"], &value["saves"]),
+        (&json!(true), &json!(10_000), &json!(4))
+    );
+    assert!(s.saves().is_empty());
+}
+
+/// Nothing may be half loaded for a reason the file showed from the start.
+#[test]
+fn what_the_file_shows_is_refused_before_any_row_is_sent() {
+    let key = json!([{ "columns": ["col-0199a1b2-c3d4-7e5f-8a6b-000000000001"], "primary": true }]);
+    let good = cities([Some(1), Some(3)], "Paris");
+    let stray = RecordBatch::try_from_iter([
+        ("id", good.column(0).clone()),
+        ("Town", good.column(1).clone()),
+    ])
+    .unwrap();
+    for (keys, rows, code) in [
+        (json!([]), &good, "no_unique_key"),
+        (
+            json!([{ "columns": ["col-0199a1b2-c3d4-7e5f-8a6b-000000000003"] }]),
+            &good,
+            "key_not_in_file",
+        ),
+        (key.clone(), &stray, "unknown_column"),
+        (
+            key.clone(),
+            &cities([Some(1), Some(1)], "Paris"),
+            "key_not_unique",
+        ),
+        (key, &cities([Some(1), None], "Paris"), "key_has_blanks"),
+    ] {
+        let s = Setup::new(info(&keys), rows, saved);
+        let out = s.append(&[]);
+        assert_eq!(error(&out)["code"], code, "{out:?}");
+        assert!(s.saves().is_empty(), "{code}");
+    }
+}
+
+#[test]
+fn a_load_that_stops_says_where_and_goes_on_from_there() {
+    let refusal = json!({ "error": "unique_violation", "reason": "id 9 is taken" }).to_string();
+    let s = Setup::keyed(&long_file(), move |before| match before {
+        1 => Response::new(409, refusal.clone()),
+        _ => Response::new(200, SAVED),
+    });
+    let out = s.append(&[]);
+    assert_eq!(out.status.code(), Some(6), "{out:?}");
+    assert_eq!(s.saves().len(), 2, "it stops at the refusal");
+    let done = ids(&s.saves()[0]).len();
+    let e = error(&out);
+    let message = e["message"].as_str().unwrap();
+    assert!(message.contains("id 9 is taken"), "{message}");
+    let added = format!("rows 1 to {done} were added");
+    assert!(message.contains(&added), "{message}");
+    let skip = format!("--skip {done}");
+    assert!(e["hint"].as_str().unwrap().contains(&skip), "{e}");
+
+    let out = s.append(&["--skip", &done.to_string()]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["rows"], 10_000 - done);
+    let after: Vec<_> = s.saves()[2..].iter().flat_map(ids).collect();
+    assert!(after.into_iter().eq(10 + done as i64..10_010));
+}
+
+/// What a run learns that repeats a save nobody answered for. It cannot say
+/// that the rows it left out are in.
+#[test]
+fn rows_that_are_already_in_can_be_gone_past() {
+    let refusal = json!({ "error": "unique_violation", "reason": "id 9 is taken" }).to_string();
+    let s = Setup::keyed(&long_file(), move |_| Response::new(409, refusal.clone()));
+    let out = s.append(&["--skip", "9000"]);
+    let e = error(&out);
+    assert_eq!(e["message"], "id 9 is taken; no row was added");
+    let hint = e["hint"].as_str().unwrap();
+    assert!(hint.contains("all of rows 9001 to 10000"), "{hint}");
+    assert!(hint.contains("--skip 10000"), "{hint}");
+}
+
+/// The rows may be in, and only the person can look.
+#[test]
+fn a_save_nobody_answered_for_is_not_sent_again() {
+    for answer in [
+        Response::new(200, SAVED).cut(),
+        Response::new(500, r#"{"error":"write_failed","reason":"boom"}"#),
+        Response::new(200, "{}"),
+    ] {
+        let s = Setup::keyed(&long_file(), move |before| match before {
+            1 => answer.clone(),
+            _ => Response::new(200, SAVED),
+        });
+        let out = s.append(&[]);
+        let e = error(&out);
+        assert_eq!(e["code"], "outcome_unknown", "{out:?}");
+        assert_eq!(s.saves().len(), 2);
+        let (first, second) = (ids(&s.saves()[0]).len(), ids(&s.saves()[1]).len());
+        let unsure = format!("rows {} to {}", first + 1, first + second);
+        assert!(e["message"].as_str().unwrap().contains(&unsure), "{e}");
+        let skip = format!("--skip {first}");
+        assert!(e["hint"].as_str().unwrap().contains(&skip), "{e}");
+    }
+}
+
+#[test]
+fn a_read_only_token_is_told_it_needs_write_access() {
+    let s = Setup::keyed(&cities([Some(1)], "Paris"), |_| {
+        Response::new(401, r#"{"error":"invalid_token"}"#)
+    });
+    let out = s.append(&[]);
+    assert_eq!(out.status.code(), Some(3));
+    let hint = error(&out)["hint"].clone();
+    assert!(hint.as_str().unwrap().contains("write access"), "{hint}");
+}
+
+#[test]
+fn a_skip_past_the_end_is_a_mistake() {
+    let s = Setup::keyed(&cities([Some(1)], "Paris"), saved);
+    let out = s.append(&["--skip", "2"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert_eq!(error(&out)["code"], "skip_too_large");
+    assert!(s.saves().is_empty());
+}

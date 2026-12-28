@@ -5,11 +5,11 @@ use std::process::ExitCode;
 use clap::ValueEnum;
 use mycorr_api::error::{ApiError, ErrorClass};
 use mycorr_api::table;
-use mycorr_data::{Format, Import as TableFile};
+use mycorr_data::{Append as Rows, Format, Import as TableFile};
 use serde::Serialize;
 use tempfile::NamedTempFile;
 
-use crate::cli::{Delete, Export, ExportFormat, Import, Table};
+use crate::cli::{Append, Delete, Export, ExportFormat, Import, Table};
 use crate::commands::session::{self, Session};
 use crate::output;
 
@@ -39,6 +39,18 @@ struct Changed {
 }
 
 #[derive(Serialize)]
+struct Appended<'a> {
+    table_id: &'a str,
+    model_id: &'a str,
+    name: String,
+    dry_run: bool,
+    rows: u64,
+    saves: u64,
+    /// The table's columns that the file does not have.
+    left_empty: Vec<String>,
+}
+
+#[derive(Serialize)]
 struct Deleted<'a> {
     table_id: &'a str,
     model_id: &'a str,
@@ -48,6 +60,7 @@ pub fn run(json: bool, table: &Table) -> ExitCode {
     session::run(json, |session| match table {
         Table::Export(args) => session.export(args),
         Table::Import(args) => session.import(args),
+        Table::Append(args) => session.append(args),
         Table::Delete(args) => session.delete(args),
     })
 }
@@ -170,6 +183,63 @@ impl Session {
         }))
     }
 
+    fn append(&mut self, args: &Append) -> Result<ExitCode, ApiError> {
+        check_table_id(&args.table)?;
+        check_model_id(&args.model)?;
+        let json = self.json;
+        let client = self.signed_in(args.org.as_deref(), &args.host)?;
+        let info =
+            table::info(client, &args.table, "latest").map_err(session::explain_rejection)?;
+        let file = Rows::open(&args.file, &info)?;
+        let left_empty = file.left_empty.clone();
+        // The whole file is read before any row is sent, so that what is wrong
+        // with it does not stop the load half way.
+        let mut saves = 0;
+        let total = file.send(args.skip, |_| {
+            saves += 1;
+            Ok(())
+        })?;
+        if args.skip > total {
+            return Err(usage(
+                "skip_too_large",
+                format!("the file has {total} rows, and --skip is {}", args.skip),
+                "leave out --skip to start from the first row",
+            ));
+        }
+        if !args.dry_run {
+            let mut done = args.skip;
+            Rows::open(&args.file, &info)?.send(args.skip, |rows| {
+                let next = done + rows.len() as u64;
+                table::append(client, &args.model, &args.table, rows).map_err(|e| {
+                    stopped(session::explain_refused_write(e), args.skip, done, next)
+                })?;
+                if saves > 1 {
+                    let text = format!("added rows {} to {next} of {total}", done + 1);
+                    output::notice(json, &text);
+                }
+                done = next;
+                Ok(())
+            })?;
+        }
+        let result = Appended {
+            table_id: &args.table,
+            model_id: &args.model,
+            name: info.name,
+            dry_run: args.dry_run,
+            rows: total - args.skip,
+            saves,
+            left_empty,
+        };
+        Ok(output::emit(json, &result, |r| {
+            let verb = if r.dry_run { "Would add" } else { "Added" };
+            let mut text = format!("{verb} {} rows to {} in {} saves", r.rows, r.name, r.saves);
+            if !r.left_empty.is_empty() {
+                text.push_str(&format!("\nLeft empty: {}", r.left_empty.join(", ")));
+            }
+            text
+        }))
+    }
+
     fn delete(&mut self, args: &Delete) -> Result<ExitCode, ApiError> {
         check_table_id(&args.table)?;
         check_model_id(&args.model)?;
@@ -185,6 +255,42 @@ impl Session {
                 r.table_id
             )
         }))
+    }
+}
+
+/// Says how far a load that began after `skip` rows got, when the save of the
+/// rows after `done`, up to `next`, failed.
+fn stopped(e: ApiError, skip: u64, done: u64, next: u64) -> ApiError {
+    let first = done + 1;
+    let (state, hint) = match e.code.as_str() {
+        "outcome_unknown" => (
+            format!("rows {first} to {next} may or may not be in"),
+            format!(
+                "run it again with --skip {done}. If those rows are in, the table's key refuses \
+                 them, and --skip {next} goes on after them"
+            ),
+        ),
+        _ if done > skip => (
+            format!("rows {} to {done} were added", skip + 1),
+            format!("once that is solved, go on with --skip {done}"),
+        ),
+        "unique_violation" => (
+            "no row was added".into(),
+            format!(
+                "if an earlier run added all of rows {first} to {next}, go past them with \
+                 --skip {next}"
+            ),
+        ),
+        _ => return e,
+    };
+    let hint = match e.hint {
+        Some(first) => format!("{first}; {hint}"),
+        None => hint,
+    };
+    ApiError {
+        message: format!("{}; {state}", e.message),
+        hint: Some(hint),
+        ..e
     }
 }
 

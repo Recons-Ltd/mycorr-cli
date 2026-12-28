@@ -138,7 +138,13 @@ impl Client {
         body: &impl Serialize,
     ) -> Result<T, ApiError> {
         let url = self.url(url)?;
-        self.send(|| self.post(&url).send_json(body))
+        // `send_json` would indent it, and the server counts every byte.
+        let body = serde_json::to_vec(body).expect("a request body always serializes");
+        self.send(|| {
+            self.post(&url)
+                .content_type("application/json")
+                .send(&body[..])
+        })
     }
 
     /// # Errors
