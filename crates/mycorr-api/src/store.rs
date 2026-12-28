@@ -200,9 +200,20 @@ pub fn default_backend(dir: &Path, is_custom_dir: bool, use_file: bool) -> Box<d
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod keychain {
-    use keyring::{Entry, Error};
+    use std::sync::LazyLock;
+
+    use keyring_core::{Entry, Error};
 
     use super::{ApiError, ErrorClass, Secret, SecretBackend};
+
+    static SYSTEM_STORE: LazyLock<keyring_core::Result<()>> = LazyLock::new(|| {
+        #[cfg(target_os = "macos")]
+        let store = apple_native_keyring_store::keychain::Store::new()?;
+        #[cfg(target_os = "windows")]
+        let store = windows_native_keyring_store::Store::new()?;
+        keyring_core::set_default_store(store);
+        Ok(())
+    });
 
     pub struct Keychain {
         pub service: String,
@@ -210,6 +221,7 @@ mod keychain {
 
     impl Keychain {
         fn entry(&self, key: &str) -> Result<Entry, ApiError> {
+            SYSTEM_STORE.as_ref().map_err(|e| failed(e))?;
             Entry::new(&self.service, key).map_err(|e| failed(&e))
         }
     }
