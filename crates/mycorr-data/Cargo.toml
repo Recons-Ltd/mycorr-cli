@@ -13,6 +13,7 @@ arrow-array = "60.2.0"
 arrow-cast = "60.2.0"
 arrow-csv = "60.2.0"
 arrow-ipc = "60.2.0"
+arrow-row = "60.2.0"
 arrow-schema = "60.2.0"
 mycorr-api = { version = "0.0.1", path = "../mycorr-api" }
 parquet = { version = "60.2.0", default-features = false, features = ["arrow", "snap"] }
