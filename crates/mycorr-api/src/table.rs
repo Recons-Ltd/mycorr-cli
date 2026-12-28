@@ -94,6 +94,16 @@ pub fn check_upload(
     client.post_form(&upload_path(model, name, key, true), &[])
 }
 
+/// The server's failures that come with a promise that no table was made.
+/// `create_failed` is not one: it is also said when a reply was lost inside.
+const MADE_NO_TABLE: [&str; 5] = [
+    "token_check_failed",
+    "lookup_failed",
+    "key_check_unavailable",
+    "description_save_failed",
+    "add_to_model_failed",
+];
+
 /// Creates a table in `model` from an uncompressed Arrow stream.
 ///
 /// # Errors
@@ -113,9 +123,10 @@ pub fn upload(
             stream,
         )
         .map_err(|e| {
-            // A proxy's 5xx has no code of the server's own.
-            let is_from_proxy = e.class == ErrorClass::Retry && e.code.starts_with("http_");
-            if !is_from_proxy && !matches!(e.code.as_str(), "network" | "unexpected_response") {
+            let code = e.code.as_str();
+            let is_unclear = matches!(code, "network" | "unexpected_response")
+                || e.status.is_some_and(|s| s >= 500) && !MADE_NO_TABLE.contains(&code);
+            if !is_unclear {
                 return e;
             }
             ApiError {
