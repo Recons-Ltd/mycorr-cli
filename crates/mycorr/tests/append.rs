@@ -306,8 +306,92 @@ fn a_rule_of_the_table_is_checked_before_any_row_is_sent() {
     }
     // As the server has it, an empty cell keeps a row out of a key.
     let batch = all(rows([None, None], Some("Rome"), " Capital "));
-    let s = Setup::new(info.to_string(), &batch, saved);
-    assert_eq!(s.append(&[]).status.code(), Some(0));
+    let mut schema = info;
+    for _ in 0..2 {
+        let s = Setup::new(schema.to_string(), &batch, saved);
+        assert_eq!(s.append(&[]).status.code(), Some(0));
+        schema["unique_keys"].as_array_mut().unwrap().reverse();
+    }
+}
+
+#[test]
+fn every_row_needs_a_complete_key_but_it_can_be_a_different_one() {
+    let schema = json!({
+        "name": "T", "active_rows": 0,
+        "columns": {"a": {"name":"a","data_type":"String"}, "b": {"name":"b","data_type":"String"}},
+        "unique_keys": [{"columns":["a","retired"],"primary":true}, {"columns":["a"]}, {"columns":["b"]}],
+    });
+    for second in [Some("y"), None] {
+        let a: ArrayRef = Arc::new(StringArray::from(vec![Some("x"), None]));
+        let b: ArrayRef = Arc::new(StringArray::from(vec![None, second]));
+        let rows = RecordBatch::try_from_iter([("a", a), ("b", b)]).unwrap();
+        let s = Setup::new(schema.to_string(), &rows, saved);
+        let out = s.append(&[]);
+        if second.is_some() {
+            assert!(out.status.success(), "{out:?}");
+        } else {
+            assert_eq!(error(&out)["code"], "key_has_blanks");
+            assert!(s.saves().is_empty());
+        }
+    }
+}
+
+#[test]
+fn equivalent_typed_keys_are_refused_before_the_first_save() {
+    for (kind, first, second) in [
+        ("Int64", "01", "1"),
+        ("UInt64", "018446744073709551615", "18446744073709551615"),
+        ("Decimal", "1.20", "12e-1"),
+        (
+            "UUID",
+            "0199a1b2-c3d4-7e5f-8a6b-000000000001",
+            "0199A1B2C3D47E5F8A6B000000000001",
+        ),
+        ("Date", "1970-01-02", "1"),
+        (
+            "Timestamp [s]",
+            "2026-01-01T01:00:00+01:00",
+            "2026-01-01T00:00:00Z",
+        ),
+        ("Timestamp [µs]", "1970-01-01T00:00:00.000001", "1"),
+        ("Timestamp [ns]", "1970-01-01T00:00:00.000000001", "1"),
+    ] {
+        let schema = json!({
+            "name": "T", "active_rows": 0,
+            "columns": {"id": {"name":"id","data_type":kind}, "text":{"name":"text","data_type":"String"}},
+            "unique_keys": [{"columns":["id"]}],
+        });
+        let ids: ArrayRef = Arc::new(StringArray::from(vec![first, second]));
+        let text: ArrayRef = Arc::new(StringArray::from_iter_values([
+            "x".repeat(800_000),
+            "y".repeat(800_000),
+        ]));
+        let rows = RecordBatch::try_from_iter([("id", ids), ("text", text)]).unwrap();
+        let s = Setup::new(schema.to_string(), &rows, saved);
+        let out = s.append(&[]);
+        assert_eq!(error(&out)["code"], "key_not_unique", "{kind}: {out:?}");
+        assert!(s.saves().is_empty(), "{kind}");
+    }
+}
+
+#[test]
+fn a_null_in_a_category_list_is_refused_before_writing() {
+    use arrow_array::builder::{ListBuilder, StringBuilder};
+    let schema = json!({
+        "name":"T", "active_rows":0,
+        "columns":{"id":{"name":"id","data_type":"Int64"},
+                   "city":{"name":"City","data_type":"Categorical","categories":{"1":"Paris"}}},
+        "unique_keys":[{"columns":["id"]}],
+    });
+    let mut lists = ListBuilder::new(StringBuilder::new());
+    lists.append_value([Some("Paris"), None]);
+    let ids: ArrayRef = Arc::new(Int64Array::from(vec![1]));
+    let rows =
+        RecordBatch::try_from_iter([("id", ids), ("City", Arc::new(lists.finish()))]).unwrap();
+    let s = Setup::new(schema.to_string(), &rows, saved);
+    let out = s.append(&[]);
+    assert_eq!(error(&out)["code"], "unknown_category");
+    assert!(s.saves().is_empty());
 }
 
 /// The server fills a category that is left out with the column's default.

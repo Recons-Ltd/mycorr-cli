@@ -8,9 +8,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
+use arrow_array::types::{
+    Date32Type, Int32Type, Int64Type, TimestampMicrosecondType, TimestampNanosecondType,
+    TimestampSecondType, UInt32Type, UInt64Type,
+};
 use arrow_array::{Array, ArrayRef, RecordBatchReader as _};
 use arrow_buffer::NullBuffer;
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
+use arrow_cast::parse::Parser;
 use arrow_schema::{DataType, TimeUnit};
 use mycorr_api::error::{ApiError, ErrorClass};
 use mycorr_api::table::{Column, TableInfo, UniqueKey};
@@ -67,9 +72,13 @@ impl Append {
         })?;
         let schema = open(file.try_clone().map_err(unreadable)?, path)?.schema();
 
+        // A key with a soft-deleted column is paused on the server.
+        let live = info.unique_keys.iter().filter(|key| {
+            !key.columns.is_empty() && key.columns.iter().all(|id| info.columns.contains_key(id))
+        });
+        let primary = live.clone().find(|key| key.primary);
         let needs_value = |id: &String, column: &Column| {
-            column.is_nullable == Some(false)
-                || (info.unique_keys.iter()).any(|key| key.primary && key.columns.contains(id))
+            column.is_nullable == Some(false) || primary.is_some_and(|key| key.columns.contains(id))
         };
         let mut columns: Vec<Target> = Vec::new();
         let mut unknown = Vec::new();
@@ -109,10 +118,7 @@ impl Append {
         }
         let is_covered =
             |key: &&UniqueKey| (key.columns.iter()).all(|id| columns.iter().any(|c| c.id == *id));
-        let keys: Vec<_> = (info.unique_keys.iter())
-            .filter(is_covered)
-            .cloned()
-            .collect();
+        let keys: Vec<_> = live.filter(is_covered).cloned().collect();
         if keys.is_empty() {
             return Err(match info.unique_keys.is_empty() {
                 true => refused(
@@ -198,7 +204,7 @@ impl Append {
                         row.insert(target.id.clone(), value);
                     }
                 }
-                check.add(&row)?;
+                check.add(&row, rows)?;
                 if rows <= skip {
                     continue;
                 }
@@ -240,6 +246,13 @@ impl Target {
             return broken("missing_value", message, ErrorClass::Conflict);
         }
         let texts = value.as_array().map_or(std::slice::from_ref(value), |v| v);
+        if self.column.data_type == "Categorical"
+            && !value.is_null()
+            && texts.iter().any(Value::is_null)
+        {
+            let message = format!("row {row} has a null item in the options for `{name}`");
+            return broken("unknown_category", message, ErrorClass::Conflict);
+        }
         let texts = texts.iter().filter_map(Value::as_str);
         if texts.clone().map(str::len).sum::<usize>() > CELL_BYTES {
             let message = format!("row {row} has more than the 1 MB a cell may hold in `{name}`");
@@ -261,32 +274,26 @@ impl Target {
 
 /// Finds rows of the file that share a key. A row with an empty cell in a key
 /// is not held to it.
-struct KeyCheck {
-    keys: Vec<Key>,
+struct KeyCheck<'a> {
+    keys: Vec<Key<'a>>,
     /// Two, for 128 random-seeded bits a row: no two keys share them by chance.
     hashers: [RandomState; 2],
 }
 
-struct Key {
-    /// Each column's id and name, and whether its text is compared in lowercase.
-    columns: Vec<(String, String, bool)>,
-    /// So that a file run again is refused, not added twice.
-    is_required: bool,
+struct Key<'a> {
+    columns: Vec<&'a Target>,
+    ignore_case: bool,
     // ponytail: 16 bytes of memory a row and key.
     prints: Vec<[u64; 2]>,
 }
 
-impl KeyCheck {
-    fn new(keys: &[UniqueKey], columns: &[Target]) -> Self {
-        let keys = keys.iter().enumerate().map(|(i, key)| Key {
+impl<'a> KeyCheck<'a> {
+    fn new(keys: &[UniqueKey], columns: &'a [Target]) -> Self {
+        let keys = keys.iter().map(|key| Key {
             columns: (key.columns.iter())
                 .filter_map(|id| columns.iter().find(|c| c.id == *id))
-                .map(|c| {
-                    let folds = key.ignore_case && c.column.data_type == "String";
-                    (c.id.clone(), c.name.clone(), folds)
-                })
                 .collect(),
-            is_required: i == 0,
+            ignore_case: key.ignore_case,
             prints: Vec::new(),
         });
         Self {
@@ -295,28 +302,30 @@ impl KeyCheck {
         }
     }
 
-    fn add(&mut self, row: &Map<String, Value>) -> Result<(), ApiError> {
+    fn add(&mut self, row: &Map<String, Value>, number: u64) -> Result<(), ApiError> {
+        let mut covered = false;
         for key in &mut self.keys {
-            let mut values = Vec::with_capacity(key.columns.len());
-            for (id, name, folds) in &key.columns {
-                match row.get(id).and_then(Value::as_str) {
-                    Some(text) if *folds => values.push(Cow::Owned(text.to_lowercase())),
-                    Some(text) => values.push(Cow::Borrowed(text)),
-                    None if key.is_required => {
-                        return Err(refused(
-                            "key_has_blanks",
-                            format!("the key column `{name}` has empty cells"),
-                            None,
-                            ErrorClass::Conflict,
-                        ));
-                    }
-                    None => break,
-                }
-            }
-            if values.len() == key.columns.len() {
+            let values: Option<Vec<_>> = key
+                .columns
+                .iter()
+                .map(|target| {
+                    let text = row.get(&target.id)?.as_str()?;
+                    Some(key_value(&target.column.data_type, text, key.ignore_case))
+                })
+                .collect();
+            if let Some(values) = values {
+                covered = true;
                 let print = self.hashers.each_ref().map(|h| h.hash_one(&values));
                 key.prints.push(print);
             }
+        }
+        if !covered {
+            return Err(refused(
+                "key_has_blanks",
+                format!("row {number} has no complete unique key"),
+                None,
+                ErrorClass::Conflict,
+            ));
         }
         Ok(())
     }
@@ -328,7 +337,7 @@ impl KeyCheck {
             key.prints.dedup();
             let repeats = all - key.prints.len();
             if repeats > 0 {
-                let names: Vec<_> = key.columns.iter().map(|(_, n, _)| n.as_str()).collect();
+                let names: Vec<_> = key.columns.iter().map(|c| c.name.as_str()).collect();
                 return Err(refused(
                     "key_not_unique",
                     format!(
@@ -342,6 +351,58 @@ impl KeyCheck {
         }
         Ok(())
     }
+}
+
+/// Match the server's parsed value for comparisons while sending the original text.
+fn key_value<'a>(kind: &str, text: &'a str, ignore_case: bool) -> Cow<'a, str> {
+    let parsed = match kind {
+        "String" if ignore_case => Some(text.to_lowercase()),
+        "UUID" => Some(
+            text.strip_prefix("urn:uuid:")
+                .unwrap_or(text)
+                .trim_matches(['{', '}'])
+                .replace('-', "")
+                .to_ascii_lowercase(),
+        ),
+        "Int32" => Int32Type::parse(text).map(|v| v.to_string()),
+        "Int64" => Int64Type::parse(text).map(|v| v.to_string()),
+        "UInt32" => UInt32Type::parse(text).map(|v| v.to_string()),
+        "UInt64" => UInt64Type::parse(text).map(|v| v.to_string()),
+        "Date" => Date32Type::parse(text)
+            .or_else(|| Int32Type::parse(text))
+            .map(|v| v.to_string()),
+        "Timestamp [s]" => TimestampSecondType::parse(text)
+            .or_else(|| Int64Type::parse(text))
+            .map(|v| v.to_string()),
+        "Timestamp [µs]" => TimestampMicrosecondType::parse(text)
+            .or_else(|| Int64Type::parse(text))
+            .map(|v| v.to_string()),
+        "Timestamp [ns]" => TimestampNanosecondType::parse(text)
+            .or_else(|| Int64Type::parse(text))
+            .map(|v| v.to_string()),
+        "Decimal" => decimal_key(text.trim()),
+        _ => None,
+    };
+    parsed.map_or(Cow::Borrowed(text), Cow::Owned)
+}
+
+// The table API omits decimal scale, so compare exact values before server rounding.
+fn decimal_key(text: &str) -> Option<String> {
+    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i64>().ok()?),
+        None => (text, 0),
+    };
+    let fraction = mantissa.split_once('.').map_or(0, |(_, f)| f.len());
+    let mut digits = mantissa.replacen('.', "", 1).parse::<i128>().ok()?;
+    if digits == 0 {
+        return Some("0".into());
+    }
+    let mut power = exponent.checked_sub(fraction as i64)?;
+    while digits % 10 == 0 {
+        digits /= 10;
+        power = power.checked_add(1)?;
+    }
+    Some(format!("{digits}e{power}"))
 }
 
 /// The values as the column keeps them. A time that would lose a part there is
