@@ -229,19 +229,12 @@ fn what_the_file_shows_is_refused_before_any_row_is_sent() {
     ])
     .unwrap();
     for (keys, rows, code) in [
-        (json!([]), &good, "no_unique_key"),
-        (
-            json!([{ "columns": ["col-0199a1b2-c3d4-7e5f-8a6b-000000000003"] }]),
-            &good,
-            "key_not_in_file",
-        ),
         (key.clone(), &stray, "unknown_column"),
         (key, &cities([Some(1), None], "Paris"), "missing_value"),
-        // Another key may have empty cells, but then a row sent twice is added twice.
         (
-            json!([{ "columns": ["col-0199a1b2-c3d4-7e5f-8a6b-000000000002"] }]),
-            &cities([Some(1), Some(2)], "Paris"),
-            "key_has_blanks",
+            json!([{ "columns": ["col-0199a1b2-c3d4-7e5f-8a6b-000000000003"], "primary":true }]),
+            &good,
+            "missing_value",
         ),
     ] {
         let s = Setup::new(info(&keys), rows, saved);
@@ -310,25 +303,72 @@ fn a_rule_of_the_table_is_checked_before_any_row_is_sent() {
 }
 
 #[test]
-fn every_row_needs_a_complete_key_but_it_can_be_a_different_one() {
+fn duplicates_are_kept_without_an_enforced_key() {
+    let id = "col-0199a1b2-c3d4-7e5f-8a6b-000000000001";
+    let notes = "col-0199a1b2-c3d4-7e5f-8a6b-000000000003";
+    for keys in [
+        json!([]),
+        json!([{"columns":[id, "retired"], "primary":true}]),
+        json!([{"columns":[id, notes]}]),
+    ] {
+        let s = Setup::new(info(&keys), &cities([Some(1); 3], "Paris"), saved);
+        for args in [&["--dry-run"][..], &[]] {
+            let out = s.append(args);
+            assert!(out.status.success(), "{keys}: {out:?}");
+            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(report["rows"], 3);
+            assert!(report.get("duplicates_skipped").is_none());
+        }
+        assert_eq!(s.sent_ids(), [1, 1, 1]);
+    }
+}
+
+#[test]
+fn only_rows_with_a_complete_unique_key_are_deduplicated() {
+    let keys = json!([{"columns":[
+        "col-0199a1b2-c3d4-7e5f-8a6b-000000000001",
+        "col-0199a1b2-c3d4-7e5f-8a6b-000000000002"
+    ]}]);
+    // City is null for id 2, so the composite key only applies to id 1.
+    let batch = cities([1, 2, 1, 2].map(Some), "Paris");
+    for (skip, expected) in [("0", vec![1, 2, 2]), ("2", vec![2])] {
+        let s = Setup::new(info(&keys), &batch, saved);
+        let out = s.append(&["--skip", skip]);
+        assert!(out.status.success(), "{out:?}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["duplicates_skipped"], 1);
+        assert_eq!(report["rows"], expected.len());
+        assert_eq!(s.sent_ids(), expected);
+    }
+}
+
+#[test]
+fn any_complete_key_is_enough_to_deduplicate() {
     let schema = json!({
         "name": "T", "active_rows": 0,
         "columns": {"a": {"name":"a","data_type":"String"}, "b": {"name":"b","data_type":"String"}},
         "unique_keys": [{"columns":["a","retired"],"primary":true}, {"columns":["a"]}, {"columns":["b"]}],
     });
-    for second in [Some("y"), None] {
-        let a: ArrayRef = Arc::new(StringArray::from(vec![Some("x"), None]));
-        let b: ArrayRef = Arc::new(StringArray::from(vec![None, second]));
-        let rows = RecordBatch::try_from_iter([("a", a), ("b", b)]).unwrap();
-        let s = Setup::new(schema.to_string(), &rows, saved);
-        let out = s.append(&[]);
-        if second.is_some() {
-            assert!(out.status.success(), "{out:?}");
-        } else {
-            assert_eq!(error(&out)["code"], "key_has_blanks");
-            assert!(s.saves().is_empty());
-        }
-    }
+    let a: ArrayRef = Arc::new(StringArray::from(vec![Some("x"), None, Some("x"), None]));
+    let b: ArrayRef = Arc::new(StringArray::from(vec![None, Some("y"), None, Some("y")]));
+    let batch = RecordBatch::try_from_iter([("a", a), ("b", b)]).unwrap();
+    let s = Setup::new(schema.to_string(), &batch, saved);
+    let out = s.append(&[]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(rows(&s.saves()[0]).len(), 2);
+}
+
+#[test]
+fn a_lost_reply_does_not_promise_that_retrying_is_safe() {
+    let s = Setup::new(info(&json!([])), &cities([Some(1); 2], "Paris"), |_| {
+        Response::new(500, "{}")
+    });
+    let e = error(&s.append(&[]));
+    assert_eq!(e["code"], "outcome_unknown");
+    let hint = e["hint"].as_str().unwrap();
+    assert!(hint.contains("check the table"), "{hint}");
+    assert!(!hint.contains("key refuses"), "{hint}");
+    assert_eq!(s.sent_ids(), [1, 1]);
 }
 
 #[test]

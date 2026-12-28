@@ -271,7 +271,7 @@ impl Session {
 fn stopped(e: ApiError, skip: u64, done: u64, next: u64, deduplicated: bool) -> ApiError {
     let first = done + 1;
     let rows = if deduplicated {
-        "distinct rows"
+        "rows after removing keyed duplicates in file range"
     } else {
         "rows"
     };
@@ -279,8 +279,8 @@ fn stopped(e: ApiError, skip: u64, done: u64, next: u64, deduplicated: bool) -> 
         "outcome_unknown" => (
             format!("{rows} {first} to {next} may or may not be in"),
             format!(
-                "run it again with --skip {done}. If those rows are in, the table's key refuses \
-                 them, and --skip {next} goes on after them"
+                "check the table before retrying. If the save succeeded, resume with --skip {next}. \
+                 Only if it failed, resume with --skip {done}. Retrying an uncertain save can add duplicates"
             ),
         ),
         _ if done > skip => (

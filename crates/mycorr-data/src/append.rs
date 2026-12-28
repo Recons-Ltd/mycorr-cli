@@ -126,25 +126,6 @@ impl Append {
         let is_covered =
             |key: &&UniqueKey| (key.columns.iter()).all(|id| columns.iter().any(|c| c.id == *id));
         let keys: Vec<_> = live.filter(is_covered).collect();
-        if keys.is_empty() {
-            return Err(match info.unique_keys.is_empty() {
-                true => refused(
-                    "no_unique_key",
-                    format!(
-                        "`{}` has no unique key, so rows sent twice would be added twice",
-                        info.name
-                    ),
-                    Some("set a unique key on the table in Mycorr first"),
-                    ErrorClass::Conflict,
-                ),
-                false => refused(
-                    "key_not_in_file",
-                    format!("the file does not have the unique key of `{}`", info.name),
-                    Some("add the key's columns to the file"),
-                    ErrorClass::Usage,
-                ),
-            });
-        }
         let mut not_in_file = Vec::new();
         for (id, column) in &info.columns {
             if columns.iter().any(|c| c.id == *id) {
@@ -166,19 +147,16 @@ impl Append {
 
         let mut check = KeyCheck::new(&keys, &columns);
         let key_columns: usize = keys.iter().map(|k| k.columns.len()).sum();
-        let mut seen = HashSet::new();
         let mut plan = Vec::new();
         let (mut bytes, mut last, mut saves, mut duplicates) = (0, 0, 0, 0);
         self.visit(&columns, None, |at, row| {
             let number = at as u64 + 1;
             let encoded = row.to_string();
-            // Only identical wire rows may be discarded. A shared key alone is a conflict.
-            if !seen.insert(Sha256::digest(encoded.as_bytes())) {
+            if check.is_duplicate(&row["cells"], &encoded) {
                 duplicates += u64::from(number > skip);
                 plan.push(Action::Skip);
                 return Ok(());
             }
-            check.add(&row["cells"], number)?;
             if number <= skip {
                 plan.push(Action::Skip);
                 return Ok(());
@@ -202,7 +180,6 @@ impl Append {
             plan.push(Action::Keep);
             Ok(())
         })?;
-        drop(seen);
         check.finish()?;
         if bytes > 0 {
             plan[last] = Action::Save;
@@ -393,6 +370,7 @@ impl Target {
 /// is not held to it.
 struct KeyCheck<'a> {
     keys: Vec<Key<'a>>,
+    seen: HashSet<[u8; 32]>,
     /// Two, for 128 random-seeded bits a row: no two keys share them by chance.
     hashers: [RandomState; 2],
 }
@@ -415,11 +393,13 @@ impl<'a> KeyCheck<'a> {
         });
         Self {
             keys: keys.collect(),
+            seen: HashSet::new(),
             hashers: Default::default(),
         }
     }
 
-    fn add(&mut self, row: &Value, number: u64) -> Result<(), ApiError> {
+    /// Record every complete key, but skip an identical row only if a key applies.
+    fn is_duplicate(&mut self, row: &Value, encoded: &str) -> bool {
         let mut covered = false;
         for key in &mut self.keys {
             let values: Option<Vec<_>> = key
@@ -431,20 +411,15 @@ impl<'a> KeyCheck<'a> {
                 })
                 .collect();
             if let Some(values) = values {
+                if !covered && !self.seen.insert(Sha256::digest(encoded.as_bytes()).into()) {
+                    return true;
+                }
                 covered = true;
                 let print = self.hashers.each_ref().map(|h| h.hash_one(&values));
                 key.prints.push(print);
             }
         }
-        if !covered {
-            return Err(refused(
-                "key_has_blanks",
-                format!("row {number} has no complete unique key"),
-                None,
-                ErrorClass::Conflict,
-            ));
-        }
-        Ok(())
+        false
     }
 
     fn finish(self) -> Result<(), ApiError> {

@@ -97,11 +97,11 @@ pub enum Table {
         after_help = "Examples:\n  mycorr table import sales.parquet --model mod-0199...\n  mycorr table import sales.parquet --model mod-0199... --name Sales --key region,id"
     )]
     Import(Import),
-    /// Add the rows of a Parquet or Arrow file to a table that has a unique key.
+    /// Add the rows of a Parquet or Arrow file to a table.
     ///
-    /// The first copy of each identical row is kept. Different rows sharing a
-    /// unique key stop the upload before any write. Existing table rows are
-    /// checked by the server when saving.
+    /// If a row fills a unique key of the table, identical copies are skipped
+    /// and conflicting values stop the upload. Otherwise every copy is kept,
+    /// so running the same file again can add those rows again.
     #[command(
         after_help = "Examples:\n  mycorr table append tab-0199... sales.parquet --model mod-0199... --dry-run\n  mycorr table append tab-0199... sales.parquet --model mod-0199..."
     )]
