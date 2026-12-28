@@ -337,6 +337,7 @@ fn refusal(status: u16, body: &str) -> ApiError {
         status: Some(status),
         message: field("error_description")
             .or_else(|| field("message"))
+            .or_else(|| field("reason"))
             .or_else(|| body.as_str().map(str::to_owned))
             .or(sentence)
             .or_else(|| code.as_ref().map(|e| format!("the server refused: {e}")))

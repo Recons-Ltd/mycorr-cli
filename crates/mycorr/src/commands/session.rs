@@ -90,6 +90,23 @@ pub fn explain_rejection(e: ApiError) -> ApiError {
     }
 }
 
+/// As [`explain_rejection`], for the door that answers a read-only token as if
+/// it were not a token at all.
+pub fn explain_refused_write(e: ApiError) -> ApiError {
+    if e.code != "invalid_token" {
+        return explain_rejection(e);
+    }
+    let hint = match env_token() {
+        Some(_) => "use a valid token with write access in MYCORR_TOKEN",
+        None => "log in again with write access: `mycorr auth login --write`",
+    };
+    ApiError {
+        message: "the server did not accept your login for making changes".into(),
+        hint: Some(hint.into()),
+        ..e
+    }
+}
+
 pub fn open_store() -> Result<ProfileStore, ApiError> {
     let dir = config_dir().ok_or_else(|| ApiError {
         status: None,

@@ -9,7 +9,7 @@ use mycorr_data::{Format, Import as TableFile};
 use serde::Serialize;
 use tempfile::NamedTempFile;
 
-use crate::cli::{Export, ExportFormat, Import, Table};
+use crate::cli::{Delete, Export, ExportFormat, Import, Table};
 use crate::commands::session::{self, Session};
 use crate::output;
 
@@ -38,22 +38,23 @@ struct Changed {
     reason: String,
 }
 
+#[derive(Serialize)]
+struct Deleted<'a> {
+    table_id: &'a str,
+    model_id: &'a str,
+}
+
 pub fn run(json: bool, table: &Table) -> ExitCode {
     session::run(json, |session| match table {
         Table::Export(args) => session.export(args),
         Table::Import(args) => session.import(args),
+        Table::Delete(args) => session.delete(args),
     })
 }
 
 impl Session {
     fn export(&mut self, args: &Export) -> Result<ExitCode, ApiError> {
-        if !args.table.starts_with("tab-") {
-            return Err(usage(
-                "invalid_table_id",
-                format!("`{}` is not a table id", args.table),
-                "a table id starts with `tab-`",
-            ));
-        }
+        check_table_id(&args.table)?;
         let format = args
             .format
             .or_else(|| named_format(&args.output))
@@ -116,14 +117,7 @@ impl Session {
     }
 
     fn import(&mut self, args: &Import) -> Result<ExitCode, ApiError> {
-        let is_id = |id: &str| id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-        if !args.model.starts_with("mod-") || !is_id(&args.model) {
-            return Err(usage(
-                "invalid_model_id",
-                format!("`{}` is not a model id", args.model),
-                "a model id starts with `mod-`",
-            ));
-        }
+        check_model_id(&args.model)?;
         let name = args
             .name
             .clone()
@@ -175,6 +169,50 @@ impl Session {
             text
         }))
     }
+
+    fn delete(&mut self, args: &Delete) -> Result<ExitCode, ApiError> {
+        check_table_id(&args.table)?;
+        check_model_id(&args.model)?;
+        let client = self.signed_in(args.org.as_deref(), &args.host)?;
+        table::delete(client, &args.model, &args.table).map_err(session::explain_refused_write)?;
+        let result = Deleted {
+            table_id: &args.table,
+            model_id: &args.model,
+        };
+        Ok(output::emit(self.json, &result, |r| {
+            format!(
+                "Moved {} to the trash. It can be restored for 30 days",
+                r.table_id
+            )
+        }))
+    }
+}
+
+fn check_table_id(id: &str) -> Result<(), ApiError> {
+    if is_id(id, "tab-") {
+        return Ok(());
+    }
+    Err(usage(
+        "invalid_table_id",
+        format!("`{id}` is not a table id"),
+        "a table id starts with `tab-`",
+    ))
+}
+
+fn check_model_id(id: &str) -> Result<(), ApiError> {
+    if is_id(id, "mod-") {
+        return Ok(());
+    }
+    Err(usage(
+        "invalid_model_id",
+        format!("`{id}` is not a model id"),
+        "a model id starts with `mod-`",
+    ))
+}
+
+/// Ids become part of a request's path.
+fn is_id(id: &str, prefix: &str) -> bool {
+    id.starts_with(prefix) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 fn named_format(path: &Path) -> Option<ExportFormat> {

@@ -3,6 +3,7 @@ use std::fs::File;
 use std::io::Read;
 
 use serde::Deserialize;
+use serde_json::{Value, json};
 
 use crate::error::{ApiError, ErrorClass};
 use crate::http::Client;
@@ -126,6 +127,22 @@ pub fn upload(
                 ..e
             }
         })
+}
+
+/// Moves a table to the trash. One that is already there is refused.
+///
+/// # Errors
+/// When the server refuses or cannot be reached.
+pub fn delete(client: &Client, model: &str, table: &str) -> Result<(), ApiError> {
+    client
+        .post_json::<Value>(
+            &format!("/server/api/model/{model}/write"),
+            &json!({
+                "table": table,
+                "operations": [{ "op": "delete_table", "hard": false }],
+            }),
+        )
+        .map(drop)
 }
 
 fn upload_path(model: &str, name: &str, key: &[String], is_check: bool) -> String {
