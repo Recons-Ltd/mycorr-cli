@@ -15,8 +15,8 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_server::{Request, Response, TestServer};
 
-const LIMITS: &str = r#"{"model_id":"mod-1","max_bytes":1000000,"limit_kind":"upload_size"}"#;
-const CREATED: &str = r#"{"model_id":"mod-1","table_id":"tab-9","description":null,"warnings":[
+const LIMITS: &str = r#"{"model_id":"mod-0199a1b2-c3d4-7e5f-8a6b-000000000001","max_bytes":1000000,"limit_kind":"upload_size"}"#;
+const CREATED: &str = r#"{"model_id":"mod-0199a1b2-c3d4-7e5f-8a6b-000000000001","table_id":"tab-9","description":null,"warnings":[
   {"column_name":"City","original_arrow_type":"Binary","normalized_arrow_type":"Utf8","reason":"converted to String"}]}"#;
 
 fn batch(ids: Vec<Option<i64>>) -> RecordBatch {
@@ -97,7 +97,13 @@ fn received(request: &Request) -> Vec<RecordBatch> {
 #[test]
 fn a_parquet_file_becomes_a_table() {
     let s = Setup::ready();
-    let out = s.import(&["cities.parquet", "--model", "mod-1", "--key", "id"]);
+    let out = s.import(&[
+        "cities.parquet",
+        "--model",
+        "mod-0199a1b2-c3d4-7e5f-8a6b-000000000001",
+        "--key",
+        "id",
+    ]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let value: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(
@@ -109,7 +115,7 @@ fn a_parquet_file_becomes_a_table() {
         ),
         (
             &json!("tab-9"),
-            &json!("mod-1"),
+            &json!("mod-0199a1b2-c3d4-7e5f-8a6b-000000000001"),
             &json!("cities"),
             &json!(3)
         )
@@ -124,7 +130,7 @@ fn a_parquet_file_becomes_a_table() {
         assert_eq!(r.headers["authorization"], "Bearer SECRET-env");
         assert!(
             r.path
-                .starts_with("/server/api/model/mod-1/tables?name=cities&pk=id"),
+                .starts_with("/server/api/model/mod-0199a1b2-c3d4-7e5f-8a6b-000000000001/tables?name=cities&pk=id"),
             "{}",
             r.path
         );
@@ -154,7 +160,13 @@ fn every_arrow_layout_is_read_whatever_the_file_is_called() {
     w.write(&rows).unwrap();
     w.finish().unwrap();
     for name in ["a.arrow", "b.data", "old.arrow"] {
-        let out = s.import(&[name, "--model", "mod-1", "--name", "Big cities"]);
+        let out = s.import(&[
+            name,
+            "--model",
+            "mod-0199a1b2-c3d4-7e5f-8a6b-000000000001",
+            "--name",
+            "Big cities",
+        ]);
         assert_eq!(out.status.code(), Some(0), "{name}: {out:?}");
     }
     for r in s.uploads() {
@@ -169,26 +181,67 @@ fn a_file_that_cannot_be_imported_is_refused_before_any_request() {
     std::fs::write(s.dir.path().join("a.csv"), "id,City\n1,Tunis\n").unwrap();
     std::fs::write(s.dir.path().join("short.arrow"), [8, 0, 0, 0, 1, 2]).unwrap();
     for (args, code) in [
-        (vec!["a.csv", "--model", "mod-1"], "unknown_format"),
-        (vec!["none.parquet", "--model", "mod-1"], "unreadable_file"),
         (
-            vec!["cities.parquet", "--model", "tab-1"],
+            vec![
+                "a.csv",
+                "--model",
+                "mod-0199a1b2-c3d4-7e5f-8a6b-000000000001",
+            ],
+            "unknown_format",
+        ),
+        (
+            vec![
+                "none.parquet",
+                "--model",
+                "mod-0199a1b2-c3d4-7e5f-8a6b-000000000001",
+            ],
+            "unreadable_file",
+        ),
+        (
+            vec![
+                "cities.parquet",
+                "--model",
+                "tab-0199a1b2-c3d4-7e5f-8a6b-000000000001",
+            ],
             "invalid_model_id",
         ),
         (
-            vec!["cities.parquet", "--model", "mod-1/../x"],
+            vec![
+                "cities.parquet",
+                "--model",
+                "mod-0199a1b2-c3d4-7e5f-8a6b-000000000001/../x",
+            ],
             "invalid_model_id",
         ),
         (
-            vec!["cities.parquet", "--model", "mod-1", "--key", "id,Town"],
+            vec![
+                "cities.parquet",
+                "--model",
+                "mod-0199a1b2-c3d4-7e5f-8a6b-000000000001",
+                "--key",
+                "id,Town",
+            ],
             "unknown_column",
         ),
         // The server drops the space, so it could key another column.
         (
-            vec!["cities.parquet", "--model", "mod-1", "--key", " id"],
+            vec![
+                "cities.parquet",
+                "--model",
+                "mod-0199a1b2-c3d4-7e5f-8a6b-000000000001",
+                "--key",
+                " id",
+            ],
             "invalid_key",
         ),
-        (vec!["short.arrow", "--model", "mod-1"], "unknown_format"),
+        (
+            vec![
+                "short.arrow",
+                "--model",
+                "mod-0199a1b2-c3d4-7e5f-8a6b-000000000001",
+            ],
+            "unknown_format",
+        ),
     ] {
         let out = s.import(&args);
         assert_eq!(error(&out)["code"], code, "{args:?}");
@@ -205,11 +258,21 @@ fn a_key_that_repeats_or_is_empty_is_refused_before_the_upload() {
         (vec![Some(1), None], "key_has_blanks"),
     ] {
         parquet(&s.dir.path().join("bad.parquet"), &batch(ids));
-        let out = s.import(&["bad.parquet", "--model", "mod-1", "--key", "id"]);
+        let out = s.import(&[
+            "bad.parquet",
+            "--model",
+            "mod-0199a1b2-c3d4-7e5f-8a6b-000000000001",
+            "--key",
+            "id",
+        ]);
         assert_eq!(error(&out)["code"], code);
         assert_eq!(out.status.code(), Some(6), "{out:?}");
         // Without a key, both are ordinary rows.
-        let out = s.import(&["bad.parquet", "--model", "mod-1"]);
+        let out = s.import(&[
+            "bad.parquet",
+            "--model",
+            "mod-0199a1b2-c3d4-7e5f-8a6b-000000000001",
+        ]);
         assert_eq!(out.status.code(), Some(0), "{out:?}");
     }
     assert_eq!(s.uploads().len(), 2);
@@ -219,7 +282,11 @@ fn a_key_that_repeats_or_is_empty_is_refused_before_the_upload() {
 fn a_refused_check_sends_no_rows() {
     let refusal = r#"{"error":"insufficient_scope","error_description":"this token cannot write"}"#;
     let s = Setup::new(Response::new(403, refusal), Response::new(201, CREATED));
-    let out = s.import(&["cities.parquet", "--model", "mod-1"]);
+    let out = s.import(&[
+        "cities.parquet",
+        "--model",
+        "mod-0199a1b2-c3d4-7e5f-8a6b-000000000001",
+    ]);
     assert_eq!(out.status.code(), Some(4));
     assert!(error(&out)["hint"].as_str().unwrap().contains("write"));
     assert!(s.uploads().is_empty());
@@ -235,7 +302,11 @@ fn a_file_over_the_limit_sends_no_rows() {
             .replace("1000000", "100")
             .replace("upload_size", kind);
         let s = Setup::new(Response::new(200, limits), Response::new(201, CREATED));
-        let out = s.import(&["cities.parquet", "--model", "mod-1"]);
+        let out = s.import(&[
+            "cities.parquet",
+            "--model",
+            "mod-0199a1b2-c3d4-7e5f-8a6b-000000000001",
+        ]);
         assert_eq!(out.status.code(), Some(7), "{out:?}");
         assert_eq!(error(&out)["code"], code);
         assert!(s.uploads().is_empty());
@@ -253,7 +324,11 @@ fn a_failure_that_may_have_made_a_table_is_not_safe_to_retry() {
         Response::new(500, r#"{"error":"create_failed"}"#),
     ] {
         let s = Setup::new(Response::new(200, LIMITS), lost);
-        let out = s.import(&["cities.parquet", "--model", "mod-1"]);
+        let out = s.import(&[
+            "cities.parquet",
+            "--model",
+            "mod-0199a1b2-c3d4-7e5f-8a6b-000000000001",
+        ]);
         assert_eq!(error(&out)["code"], "outcome_unknown");
         assert_eq!(out.status.code(), Some(1), "{out:?}");
         assert_eq!(s.uploads().len(), 1);
@@ -265,7 +340,11 @@ fn a_failure_that_made_no_table_is_safe_to_retry() {
     for code in ["lookup_failed", "add_to_model_failed"] {
         let failed = Response::new(503, json!({ "error": code }).to_string());
         let s = Setup::new(Response::new(200, LIMITS), failed);
-        let out = s.import(&["cities.parquet", "--model", "mod-1"]);
+        let out = s.import(&[
+            "cities.parquet",
+            "--model",
+            "mod-0199a1b2-c3d4-7e5f-8a6b-000000000001",
+        ]);
         assert_eq!(error(&out)["code"], code);
         assert_eq!(out.status.code(), Some(8));
     }
@@ -279,7 +358,11 @@ fn the_servers_own_words_about_a_login_are_kept() {
         Response::new(401, body.to_string()),
         Response::new(201, CREATED),
     );
-    let out = s.import(&["cities.parquet", "--model", "mod-1"]);
+    let out = s.import(&[
+        "cities.parquet",
+        "--model",
+        "mod-0199a1b2-c3d4-7e5f-8a6b-000000000001",
+    ]);
     assert_eq!(error(&out)["message"], why);
     assert!(error(&out)["hint"].is_string());
     assert_eq!(out.status.code(), Some(3));

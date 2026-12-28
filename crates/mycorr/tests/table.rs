@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_server::{Request, Response, TestServer};
 
-const INFO: &str = r#"{"table_id":"tab-1","name":"Cities","active_rows":2,
+const INFO: &str = r#"{"table_id":"tab-0199a1b2-c3d4-7e5f-8a6b-000000000001","name":"Cities","active_rows":2,
   "columns":{"col-1":{"name":"City","data_type":"String","is_nullable":true,"categories":null}}}"#;
 
 fn rows() -> Vec<u8> {
@@ -47,7 +47,12 @@ impl Setup {
         }
         command
             .current_dir(self.dir.path())
-            .args(["table", "export", "tab-1", "--json"])
+            .args([
+                "table",
+                "export",
+                "tab-0199a1b2-c3d4-7e5f-8a6b-000000000001",
+                "--json",
+            ])
             .args(args)
             .env("MYCORR_HOST", self.server.url())
             .env("MYCORR_CONFIG_DIR", self.dir.path().join("config"))
@@ -120,9 +125,9 @@ fn a_csv_export_writes_the_file_and_says_what_it_did() {
     for request in s.server.requests() {
         assert_eq!(request.headers["authorization"], "Bearer SECRET-env");
         assert!(
-            request
-                .path
-                .ends_with("?table_id=tab-1&version_alias=latest&scope=read"),
+            request.path.ends_with(
+                "?table_id=tab-0199a1b2-c3d4-7e5f-8a6b-000000000001&version_alias=latest&scope=read"
+            ),
             "{}",
             request.path
         );

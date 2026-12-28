@@ -97,6 +97,9 @@ pub enum Table {
         after_help = "Examples:\n  mycorr table import sales.parquet --model mod-0199...\n  mycorr table import sales.parquet --model mod-0199... --name Sales --key region,id"
     )]
     Import(Import),
+    /// Move a table to the trash, where it can be restored for 30 days.
+    #[command(after_help = "Examples:\n  mycorr table delete tab-0199... --model mod-0199...")]
+    Delete(Delete),
 }
 
 #[derive(Debug, Args)]
@@ -136,6 +139,21 @@ pub struct Import {
     /// The columns that together name a row, separated by commas.
     #[arg(long, value_delimiter = ',', value_parser = NonEmptyStringValueParser::new())]
     pub key: Vec<String>,
+    /// An org's id or exact name. The default org when left out.
+    #[arg(long, env = "MYCORR_ORG")]
+    pub org: Option<String>,
+    /// The Mycorr server to use with `MYCORR_TOKEN`. A saved login has its own.
+    #[arg(long, env = "MYCORR_HOST", default_value = DEFAULT_HOST)]
+    pub host: String,
+}
+
+#[derive(Debug, Args)]
+pub struct Delete {
+    /// The table's id, which starts with `tab-`.
+    pub table: String,
+    /// The id of the model the table is in, which starts with `mod-`.
+    #[arg(long)]
+    pub model: String,
     /// An org's id or exact name. The default org when left out.
     #[arg(long, env = "MYCORR_ORG")]
     pub org: Option<String>,
