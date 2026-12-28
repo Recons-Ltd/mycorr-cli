@@ -24,6 +24,12 @@ pub struct TableInfo {
 #[derive(Debug, Clone, Deserialize)]
 pub struct UniqueKey {
     pub columns: Vec<String>,
+    /// The primary key, whose columns are never empty.
+    #[serde(default)]
+    pub primary: bool,
+    /// Text is compared in lowercase.
+    #[serde(default)]
+    pub ignore_case: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -33,6 +39,9 @@ pub struct Column {
     /// `None` when not categorical, or from a server older than the field.
     #[serde(default)]
     pub categories: Option<BTreeMap<u32, String>>,
+    /// `None` from a server older than the field.
+    #[serde(default)]
+    pub is_nullable: Option<bool>,
 }
 
 /// # Errors

@@ -37,7 +37,7 @@ impl Import {
     /// # Errors
     /// When the file cannot be read, is another kind, or lacks a `key` column.
     pub fn open(path: &Path, key: &[String]) -> Result<Self, ApiError> {
-        let batches = open(path)?;
+        let batches = open(File::open(path).map_err(unreadable)?, path)?;
         let schema = batches.schema();
         let key = key
             .iter()
@@ -90,8 +90,9 @@ impl Import {
 }
 
 /// The rows of a Parquet file or either Arrow layout, told apart by content.
-pub(crate) fn open(path: &Path) -> Result<Box<dyn RecordBatchReader>, ApiError> {
-    let mut file = File::open(path).map_err(unreadable)?;
+/// `path` is what to call the file.
+pub(crate) fn open(mut file: File, path: &Path) -> Result<Box<dyn RecordBatchReader>, ApiError> {
+    file.rewind().map_err(unreadable)?;
     let mut start = Vec::new();
     (&file)
         .take(6)
@@ -214,7 +215,7 @@ fn sent_size(piece: &RecordBatch) -> Result<u64, ArrowError> {
 
 /// Finds what the server would refuse in a key, before the upload. The server
 /// still decides: this compares values as the file has them.
-pub(crate) struct KeyCheck {
+struct KeyCheck {
     key: Vec<(String, usize)>,
     /// `None` without a key, or when its types have no order to compare by.
     converter: Option<RowConverter>,
@@ -225,7 +226,7 @@ pub(crate) struct KeyCheck {
 }
 
 impl KeyCheck {
-    pub(crate) fn new(key: Vec<(String, usize)>, batches: &impl RecordBatchReader) -> Self {
+    fn new(key: Vec<(String, usize)>, batches: &impl RecordBatchReader) -> Self {
         let schema = batches.schema();
         let fields: Vec<_> = key
             .iter()
@@ -242,7 +243,7 @@ impl KeyCheck {
         }
     }
 
-    pub(crate) fn add(&mut self, batch: &RecordBatch) -> Result<(), ApiError> {
+    fn add(&mut self, batch: &RecordBatch) -> Result<(), ApiError> {
         let columns: Vec<_> = self
             .key
             .iter()
@@ -274,7 +275,7 @@ impl KeyCheck {
         Ok(())
     }
 
-    pub(crate) fn finish(mut self) -> Result<(), ApiError> {
+    fn finish(mut self) -> Result<(), ApiError> {
         self.prints.sort_unstable();
         let all = self.prints.len();
         self.prints.dedup();
@@ -339,7 +340,7 @@ pub(crate) fn unreadable(why: impl Into<ArrowError>) -> ApiError {
     )
 }
 
-fn unwritten(why: impl std::fmt::Display) -> ApiError {
+pub(crate) fn unwritten(why: impl std::fmt::Display) -> ApiError {
     refused(
         "write_failed",
         format!("the upload could not be prepared in the temporary directory: {why}"),

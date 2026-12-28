@@ -1,18 +1,22 @@
 //! Turns a table file into rows for a table that already exists.
 
-use std::path::Path;
+use std::borrow::Cow;
+use std::fs::File;
+use std::hash::{BuildHasher, RandomState};
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
-use arrow_array::{Array, ArrayRef, RecordBatchReader};
+use arrow_array::{Array, ArrayRef, RecordBatchReader as _};
 use arrow_buffer::NullBuffer;
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use arrow_schema::{DataType, TimeUnit};
 use mycorr_api::error::{ApiError, ErrorClass};
-use mycorr_api::table::{Column, TableInfo};
+use mycorr_api::table::{Column, TableInfo, UniqueKey};
 use serde_json::{Map, Value, json};
 
-use crate::import::{KeyCheck, open, refused, unreadable};
+use crate::import::{open, refused, unreadable, unwritten};
 
 /// What the rows of one save come to. The server takes 2 MiB, but the same
 /// rows are longer inside it: 1.7 MiB sent has been refused there, after 1.6
@@ -22,15 +26,29 @@ const SAVE_BYTES: usize = 1536 * 1024;
 /// the key's columns.
 const KEY_BYTES: usize = 40;
 
-/// A table file matched to the table its rows go to, and not read yet.
+/// The longest text the server takes in one cell.
+const CELL_BYTES: usize = 1024 * 1024;
+
+/// A table file matched to the table its rows go to.
 pub struct Append {
-    batches: Box<dyn RecordBatchReader>,
-    /// The table's column for each of the file's, with its id.
-    columns: Vec<(String, Column)>,
-    /// The key's column names, and where each is in the file.
-    key: Vec<(String, usize)>,
-    /// The table's columns that the file does not have.
-    pub left_empty: Vec<String>,
+    /// A copy of our own, so that what was checked is what is sent.
+    file: File,
+    path: PathBuf,
+    /// The table's column for each of the file's, in the file's order.
+    columns: Vec<Target>,
+    /// Every unique key of the table that the file covers.
+    keys: Vec<UniqueKey>,
+    /// The table's columns that the file does not have. A category among them
+    /// gets its default.
+    pub not_in_file: Vec<String>,
+}
+
+/// A column of the table that the file fills.
+struct Target {
+    id: String,
+    name: String,
+    column: Column,
+    needs_value: bool,
 }
 
 impl Append {
@@ -41,9 +59,19 @@ impl Append {
     /// cover a unique key of the table. Without a key, rows sent twice would be
     /// added twice.
     pub fn open(path: &Path, info: &TableInfo) -> Result<Self, ApiError> {
-        let batches = open(path)?;
-        let schema = batches.schema();
-        let mut columns: Vec<(String, Column)> = Vec::new();
+        let mut file = tempfile::tempfile().map_err(unwritten)?;
+        let mut original = File::open(path).map_err(unreadable)?;
+        io::copy(&mut original, &mut file).map_err(|e| match e.kind() {
+            io::ErrorKind::StorageFull => unwritten(e),
+            _ => unreadable(e),
+        })?;
+        let schema = open(file.try_clone().map_err(unreadable)?, path)?.schema();
+
+        let needs_value = |id: &String, column: &Column| {
+            column.is_nullable == Some(false)
+                || (info.unique_keys.iter()).any(|key| key.primary && key.columns.contains(id))
+        };
+        let mut columns: Vec<Target> = Vec::new();
         let mut unknown = Vec::new();
         for field in schema.fields() {
             let name = field.name();
@@ -53,8 +81,13 @@ impl Append {
                 .filter(|(_, c)| c.name.as_ref() == Some(name));
             match (named.next(), named.next()) {
                 (None, _) => unknown.push(format!("`{name}`")),
-                (Some((id, column)), None) if columns.iter().all(|(seen, _)| seen != id) => {
-                    columns.push((id.clone(), column.clone()));
+                (Some((id, column)), None) if columns.iter().all(|c| c.id != *id) => {
+                    columns.push(Target {
+                        id: id.clone(),
+                        name: name.clone(),
+                        column: column.clone(),
+                        needs_value: needs_value(id, column),
+                    });
                 }
                 _ => {
                     return Err(refused(
@@ -74,15 +107,14 @@ impl Append {
                 ErrorClass::Usage,
             ));
         }
-        let place = |id: &String| {
-            let at = columns.iter().position(|(of, _)| of == id)?;
-            Some((schema.field(at).name().clone(), at))
-        };
-        let key = info
-            .unique_keys
-            .iter()
-            .find_map(|key| key.columns.iter().map(place).collect::<Option<Vec<_>>>())
-            .ok_or_else(|| match info.unique_keys.is_empty() {
+        let is_covered =
+            |key: &&UniqueKey| (key.columns.iter()).all(|id| columns.iter().any(|c| c.id == *id));
+        let keys: Vec<_> = (info.unique_keys.iter())
+            .filter(is_covered)
+            .cloned()
+            .collect();
+        if keys.is_empty() {
+            return Err(match info.unique_keys.is_empty() {
                 true => refused(
                     "no_unique_key",
                     format!(
@@ -98,19 +130,32 @@ impl Append {
                     Some("add the key's columns to the file"),
                     ErrorClass::Usage,
                 ),
-            })?;
-        let mut left_empty: Vec<_> = info
-            .columns
-            .iter()
-            .filter(|(id, _)| columns.iter().all(|(of, _)| of != *id))
-            .map(|(id, column)| column.name.as_ref().unwrap_or(id).clone())
-            .collect();
-        left_empty.sort_unstable();
+            });
+        }
+        let mut not_in_file = Vec::new();
+        for (id, column) in &info.columns {
+            if columns.iter().any(|c| c.id == *id) {
+                continue;
+            }
+            let name = column.name.as_ref().unwrap_or(id);
+            // A category may have a default, which only the server knows.
+            if needs_value(id, column) && column.data_type != "Categorical" {
+                return Err(refused(
+                    "missing_value",
+                    format!("the table's column `{name}` cannot be empty, and the file lacks it"),
+                    None,
+                    ErrorClass::Conflict,
+                ));
+            }
+            not_in_file.push(name.clone());
+        }
+        not_in_file.sort_unstable();
         Ok(Self {
-            batches,
+            file,
+            path: path.to_owned(),
             columns,
-            key,
-            left_empty,
+            keys,
+            not_in_file,
         })
     }
 
@@ -118,43 +163,47 @@ impl Append {
     /// the server takes, and returns how many rows the file has.
     ///
     /// # Errors
-    /// The first that `save` returns. Or when a row cannot be read or sent, or
-    /// the key is empty or repeats, which can come after some rows were saved.
+    /// The first that `save` returns. Or when a row breaks a rule of the table,
+    /// which can come after some rows were saved: run it once with a `save`
+    /// that does nothing to find those first.
     pub fn send(
-        self,
+        &self,
         skip: u64,
         mut save: impl FnMut(&[Value]) -> Result<(), ApiError>,
     ) -> Result<u64, ApiError> {
-        let key_bytes = KEY_BYTES * self.key.len();
-        let mut check = KeyCheck::new(self.key, &self.batches);
+        let mut check = KeyCheck::new(&self.keys, &self.columns);
+        // The server checks all the keys in one request.
+        let key_columns: usize = self.keys.iter().map(|k| k.columns.len()).sum();
         let mut rows = 0;
         let mut waiting = Vec::new();
         let mut bytes = 0;
-        for batch in self.batches {
+        for batch in open(self.file.try_clone().map_err(unreadable)?, &self.path)? {
             let batch = batch.map_err(unreadable)?;
-            check.add(&batch)?;
             let arrays = self.columns.iter().zip(batch.columns());
             let arrays = arrays
-                .map(|((_, column), array)| as_stored(array, column))
+                .map(|(target, array)| as_stored(array, &target.column))
                 .collect::<Result<Vec<_>, _>>()?;
             let cells = self.columns.iter().zip(&arrays);
             let cells = cells
-                .map(|((id, column), array)| Ok((id, Cells::new(array, column)?)))
+                .map(|(target, array)| Ok((target, Cells::new(array, &target.column)?)))
                 .collect::<Result<Vec<_>, ApiError>>()?;
             for at in 0..batch.num_rows() {
                 rows += 1;
+                let mut row = Map::new();
+                for (target, cells) in &cells {
+                    let value = cells.get(at)?;
+                    target.check(&value, rows)?;
+                    // The server gives a category that is left out its default.
+                    if !value.is_null() || target.column.data_type == "Categorical" {
+                        row.insert(target.id.clone(), value);
+                    }
+                }
+                check.add(&row)?;
                 if rows <= skip {
                     continue;
                 }
-                let mut row = Map::new();
-                for (id, cells) in &cells {
-                    match cells.get(at)? {
-                        Value::Null => {}
-                        value => drop(row.insert((*id).clone(), value)),
-                    }
-                }
                 let row = json!({ "cells": row });
-                let size = row.to_string().len() + 1 + key_bytes;
+                let size = row.to_string().len() + 1 + KEY_BYTES * key_columns;
                 if size > SAVE_BYTES {
                     return Err(refused(
                         "row_too_large",
@@ -177,6 +226,121 @@ impl Append {
         }
         check.finish()?;
         Ok(rows)
+    }
+}
+
+impl Target {
+    /// Refuses what the server would refuse in a cell. It still decides: only
+    /// it knows whether a text reads as the column's type, for one.
+    fn check(&self, value: &Value, row: u64) -> Result<(), ApiError> {
+        let name = &self.name;
+        let broken = |code, message, class| Err(refused(code, message, None, class));
+        if value.is_null() && self.needs_value {
+            let message = format!("row {row} has no `{name}`, and that column cannot be empty");
+            return broken("missing_value", message, ErrorClass::Conflict);
+        }
+        let texts = value.as_array().map_or(std::slice::from_ref(value), |v| v);
+        let texts = texts.iter().filter_map(Value::as_str);
+        if texts.clone().map(str::len).sum::<usize>() > CELL_BYTES {
+            let message = format!("row {row} has more than the 1 MB a cell may hold in `{name}`");
+            return broken("cell_too_large", message, ErrorClass::Limit);
+        }
+        if let Some(labels) = &self.column.categories {
+            for text in texts {
+                if labels.values().all(|label| label != text.trim()) {
+                    let shown: String = text.chars().take(100).collect();
+                    let message =
+                        format!("row {row} has `{shown}`, which `{name}` has no option for");
+                    return broken("unknown_category", message, ErrorClass::Conflict);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Finds rows of the file that share a key. A row with an empty cell in a key
+/// is not held to it.
+struct KeyCheck {
+    keys: Vec<Key>,
+    /// Two, for 128 random-seeded bits a row: no two keys share them by chance.
+    hashers: [RandomState; 2],
+}
+
+struct Key {
+    /// Each column's id and name, and whether its text is compared in lowercase.
+    columns: Vec<(String, String, bool)>,
+    /// So that a file run again is refused, not added twice.
+    is_required: bool,
+    // ponytail: 16 bytes of memory a row and key.
+    prints: Vec<[u64; 2]>,
+}
+
+impl KeyCheck {
+    fn new(keys: &[UniqueKey], columns: &[Target]) -> Self {
+        let keys = keys.iter().enumerate().map(|(i, key)| Key {
+            columns: (key.columns.iter())
+                .filter_map(|id| columns.iter().find(|c| c.id == *id))
+                .map(|c| {
+                    let folds = key.ignore_case && c.column.data_type == "String";
+                    (c.id.clone(), c.name.clone(), folds)
+                })
+                .collect(),
+            is_required: i == 0,
+            prints: Vec::new(),
+        });
+        Self {
+            keys: keys.collect(),
+            hashers: Default::default(),
+        }
+    }
+
+    fn add(&mut self, row: &Map<String, Value>) -> Result<(), ApiError> {
+        for key in &mut self.keys {
+            let mut values = Vec::with_capacity(key.columns.len());
+            for (id, name, folds) in &key.columns {
+                match row.get(id).and_then(Value::as_str) {
+                    Some(text) if *folds => values.push(Cow::Owned(text.to_lowercase())),
+                    Some(text) => values.push(Cow::Borrowed(text)),
+                    None if key.is_required => {
+                        return Err(refused(
+                            "key_has_blanks",
+                            format!("the key column `{name}` has empty cells"),
+                            None,
+                            ErrorClass::Conflict,
+                        ));
+                    }
+                    None => break,
+                }
+            }
+            if values.len() == key.columns.len() {
+                let print = self.hashers.each_ref().map(|h| h.hash_one(&values));
+                key.prints.push(print);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<(), ApiError> {
+        for mut key in self.keys {
+            let all = key.prints.len();
+            key.prints.sort_unstable();
+            key.prints.dedup();
+            let repeats = all - key.prints.len();
+            if repeats > 0 {
+                let names: Vec<_> = key.columns.iter().map(|(_, n, _)| n.as_str()).collect();
+                return Err(refused(
+                    "key_not_unique",
+                    format!(
+                        "the key ({}) is not unique: {repeats} of {all} rows repeat an earlier one",
+                        names.join(", ")
+                    ),
+                    None,
+                    ErrorClass::Conflict,
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -284,7 +448,11 @@ impl<'a> Cells<'a> {
         }
         if let Some(lists) = self.array.as_list_opt::<i32>() {
             let items = lists.value(row);
-            return Ok(items.as_string::<i32>().iter().collect());
+            // The server keeps no empty list.
+            return Ok(match items.is_empty() {
+                true => Value::Null,
+                false => items.as_string::<i32>().iter().collect(),
+            });
         }
         let text = self.text.value(row).try_to_string().map_err(unreadable)?;
         Ok(match text.strip_suffix(".0") {
@@ -305,7 +473,7 @@ mod tests {
         DurationMillisecondArray, Float32Array, Float64Array, Int64Array, StringArray,
         TimestampMillisecondArray, TimestampNanosecondArray,
     };
-    use serde_json::json;
+    use arrow_ipc::writer::StreamWriter;
 
     use super::*;
 
@@ -314,10 +482,41 @@ mod tests {
             name: Some("C".into()),
             data_type: data_type.into(),
             categories: None,
+            is_nullable: None,
         };
         let array = as_stored(&array, &column)?;
         let cells = Cells::new(&array, &column)?;
         (0..array.len()).map(|row| cells.get(row)).collect()
+    }
+
+    #[test]
+    fn a_file_replaced_after_the_check_is_not_what_is_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rows.arrow");
+        let write = |ids: Vec<i64>| {
+            let ids: ArrayRef = Arc::new(Int64Array::from(ids));
+            let batch = arrow_array::RecordBatch::try_from_iter([("id", ids)]).unwrap();
+            let file = File::create(&path).unwrap();
+            let mut writer = StreamWriter::try_new(file, &batch.schema()).unwrap();
+            writer.write(&batch).unwrap();
+            writer.finish().unwrap();
+        };
+        let info = json!({
+            "name": "T", "active_rows": 0,
+            "columns": { "col-1": { "name": "id", "data_type": "Int64" } },
+            "unique_keys": [{ "columns": ["col-1"] }],
+        });
+        let info: TableInfo = serde_json::from_value(info).unwrap();
+        write(vec![1, 2, 3]);
+        let rows = Append::open(&path, &info).unwrap();
+        assert_eq!(rows.send(0, |_| Ok(())), Ok(3));
+        write(vec![9]);
+        let mut sent = 0;
+        let total = rows.send(0, |rows| {
+            sent += rows.len();
+            Ok(())
+        });
+        assert_eq!((total, sent), (Ok(3), 3));
     }
 
     /// The server reads each of these texts back as the value it came from.

@@ -47,7 +47,7 @@ struct Appended<'a> {
     rows: u64,
     saves: u64,
     /// The table's columns that the file does not have.
-    left_empty: Vec<String>,
+    not_in_file: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -191,11 +191,11 @@ impl Session {
         let info =
             table::info(client, &args.table, "latest").map_err(session::explain_rejection)?;
         let file = Rows::open(&args.file, &info)?;
-        let left_empty = file.left_empty.clone();
         // The whole file is read before any row is sent, so that what is wrong
         // with it does not stop the load half way.
-        let mut saves = 0;
-        let total = file.send(args.skip, |_| {
+        let (mut done, mut saves) = (args.skip, 0);
+        let total = file.send(args.skip, |rows| {
+            done += rows.len() as u64;
             saves += 1;
             Ok(())
         })?;
@@ -207,17 +207,19 @@ impl Session {
             ));
         }
         if !args.dry_run {
-            let mut done = args.skip;
-            Rows::open(&args.file, &info)?.send(args.skip, |rows| {
+            let is_long = saves > 1;
+            (done, saves) = (args.skip, 0);
+            file.send(args.skip, |rows| {
                 let next = done + rows.len() as u64;
                 table::append(client, &args.model, &args.table, rows).map_err(|e| {
                     stopped(session::explain_refused_write(e), args.skip, done, next)
                 })?;
-                if saves > 1 {
+                if is_long {
                     let text = format!("added rows {} to {next} of {total}", done + 1);
                     output::notice(json, &text);
                 }
                 done = next;
+                saves += 1;
                 Ok(())
             })?;
         }
@@ -226,15 +228,15 @@ impl Session {
             model_id: &args.model,
             name: info.name,
             dry_run: args.dry_run,
-            rows: total - args.skip,
+            rows: done - args.skip,
             saves,
-            left_empty,
+            not_in_file: file.not_in_file,
         };
         Ok(output::emit(json, &result, |r| {
             let verb = if r.dry_run { "Would add" } else { "Added" };
             let mut text = format!("{verb} {} rows to {} in {} saves", r.rows, r.name, r.saves);
-            if !r.left_empty.is_empty() {
-                text.push_str(&format!("\nLeft empty: {}", r.left_empty.join(", ")));
+            if !r.not_in_file.is_empty() {
+                text.push_str(&format!("\nNot in the file: {}", r.not_in_file.join(", ")));
             }
             text
         }))

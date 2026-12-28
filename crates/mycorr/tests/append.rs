@@ -46,7 +46,11 @@ fn cities(ids: impl IntoIterator<Item = Option<i64>>, city: &str) -> RecordBatch
 
 fn parquet(path: &Path, batch: &RecordBatch) {
     let mut w = ArrowWriter::try_new(File::create(path).unwrap(), batch.schema(), None).unwrap();
-    w.write(batch).unwrap();
+    for at in (0..batch.num_rows()).step_by(1000) {
+        w.write(&batch.slice(at, 1000.min(batch.num_rows() - at)))
+            .unwrap();
+        w.flush().unwrap();
+    }
     w.close().unwrap();
 }
 
@@ -150,7 +154,7 @@ fn rows_are_added_by_column_name() {
         value,
         json!({
             "table_id": TABLE, "model_id": MODEL, "name": "Cities", "dry_run": false,
-            "rows": 2, "saves": 1, "left_empty": ["Notes"],
+            "rows": 2, "saves": 1, "not_in_file": ["Notes"],
         })
     );
 
@@ -237,13 +241,122 @@ fn what_the_file_shows_is_refused_before_any_row_is_sent() {
             &cities([Some(1), Some(1)], "Paris"),
             "key_not_unique",
         ),
-        (key, &cities([Some(1), None], "Paris"), "key_has_blanks"),
+        (key, &cities([Some(1), None], "Paris"), "missing_value"),
+        // Another key may have empty cells, but then a row sent twice is added twice.
+        (
+            json!([{ "columns": ["col-0199a1b2-c3d4-7e5f-8a6b-000000000002"] }]),
+            &cities([Some(1), Some(2)], "Paris"),
+            "key_has_blanks",
+        ),
     ] {
         let s = Setup::new(info(&keys), rows, saved);
         let out = s.append(&[]);
         assert_eq!(error(&out)["code"], code, "{out:?}");
         assert!(s.saves().is_empty(), "{code}");
     }
+}
+
+/// A table whose rules the file has to meet, and one row that breaks one.
+#[test]
+fn a_rule_of_the_table_is_checked_before_any_row_is_sent() {
+    let text = |name: &str, nullable: bool| json!({ "name": name, "data_type": "String", "is_nullable": nullable });
+    let columns = json!({
+        "col-id": { "name": "id", "data_type": "Int64", "is_nullable": true },
+        "col-code": text("Code", true),
+        "col-city": text("City", false),
+        "col-kind": { "name": "Kind", "data_type": "Categorical", "is_nullable": true,
+                      "categories": { "1": "Port", "2": "Capital" } },
+    });
+    let keys = json!([
+        { "columns": ["col-id"], "primary": true },
+        { "columns": ["col-code"], "primary": false, "ignore_case": true },
+    ]);
+    let info = json!({ "name": "T", "active_rows": 0, "columns": columns, "unique_keys": keys });
+    let long = "x".repeat(1024 * 1024 + 1);
+    let rows = |code: [Option<&str>; 2], city: Option<&str>, kind: &str| {
+        let ids: ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
+        let codes: ArrayRef = Arc::new(StringArray::from(code.to_vec()));
+        let cities: ArrayRef = Arc::new(StringArray::from(vec![Some("Oslo"), city]));
+        let kinds: ArrayRef = Arc::new(StringArray::from(vec!["Port", kind]));
+        [
+            ("id", ids),
+            ("Code", codes),
+            ("City", cities),
+            ("Kind", kinds),
+        ]
+    };
+    let two = [Some("a"), Some("b")];
+    let all = |columns: [(&str, ArrayRef); 4]| RecordBatch::try_from_iter(columns).unwrap();
+    let without_city = rows(two, Some("Rome"), "Port").into_iter();
+    let without_city =
+        RecordBatch::try_from_iter(without_city.filter(|(name, _)| *name != "City")).unwrap();
+    for (batch, code) in [
+        (
+            all(rows([Some("Foo"), Some("foo")], Some("Rome"), "Port")),
+            "key_not_unique",
+        ),
+        (all(rows(two, None, "Port")), "missing_value"),
+        (without_city, "missing_value"),
+        (all(rows(two, Some(&long), "Port")), "cell_too_large"),
+        (all(rows(two, Some("Rome"), "Village")), "unknown_category"),
+    ] {
+        let s = Setup::new(info.to_string(), &batch, saved);
+        let out = s.append(&["--dry-run"]);
+        assert_eq!(error(&out)["code"], code, "{out:?}");
+    }
+    // As the server has it, an empty cell keeps a row out of a key.
+    let batch = all(rows([None, None], Some("Rome"), " Capital "));
+    let s = Setup::new(info.to_string(), &batch, saved);
+    assert_eq!(s.append(&[]).status.code(), Some(0));
+}
+
+/// The server fills a category that is left out with the column's default.
+#[test]
+fn an_empty_category_is_sent_as_empty() {
+    let columns = json!({
+        "col-id": { "name": "id", "data_type": "Int64" },
+        "col-kind": { "name": "City", "data_type": "Categorical", "categories": { "1": "Paris" } },
+    });
+    let keys = json!([{ "columns": ["col-id"], "primary": true }]);
+    let info = json!({ "name": "T", "active_rows": 0, "columns": columns, "unique_keys": keys });
+    let batch = cities([Some(1), Some(2)], "Paris");
+    let s = Setup::new(info.to_string(), &batch, saved);
+    assert_eq!(s.append(&[]).status.code(), Some(0));
+    assert_eq!(
+        rows(&s.saves()[0])[1]["cells"],
+        json!({ "col-id": "2", "col-kind": null })
+    );
+}
+
+/// What was checked is what is sent, whatever happens to the file meanwhile.
+#[test]
+fn a_file_replaced_during_the_load_does_not_change_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cities.parquet");
+    let ids = (0..30_000).map(|i| Some(i + 10));
+    parquet(&path, &cities(ids, &"x".repeat(150)));
+    let key = info(
+        &json!([{ "columns": ["col-0199a1b2-c3d4-7e5f-8a6b-000000000001"], "primary": true }]),
+    );
+    let saves = AtomicUsize::new(0);
+    let target = path.clone();
+    let server = TestServer::start(move |r| {
+        if r.path.starts_with("/data/tableinfo") {
+            return Response::new(200, key.clone());
+        }
+        if saves.fetch_add(1, Ordering::SeqCst) == 0 {
+            // Written over in place, which an open file would see.
+            parquet(&target, &cities([Some(1)], "Oslo"));
+        }
+        Response::new(200, SAVED)
+    });
+    let s = Setup { server, dir };
+    let out = s.append(&[]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let sent: usize = s.saves().iter().map(|save| rows(save).len()).sum();
+    assert_eq!((sent, &value["rows"]), (30_000, &json!(30_000)));
+    assert_eq!(value["saves"], s.saves().len());
 }
 
 #[test]
