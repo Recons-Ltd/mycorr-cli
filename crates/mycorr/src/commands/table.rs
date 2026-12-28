@@ -210,9 +210,16 @@ fn check_model_id(id: &str) -> Result<(), ApiError> {
     ))
 }
 
-/// Ids become part of a request's path.
+/// A prefix and a UUID. Ids become part of a request's path.
 fn is_id(id: &str, prefix: &str) -> bool {
-    id.starts_with(prefix) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    let Some(uuid) = id.strip_prefix(prefix) else {
+        return false;
+    };
+    let groups = uuid.split('-').map(|group| {
+        let is_hex = group.bytes().all(|b| b.is_ascii_hexdigit());
+        if is_hex { group.len() } else { 0 }
+    });
+    groups.eq([8, 4, 4, 4, 12])
 }
 
 fn named_format(path: &Path) -> Option<ExportFormat> {
