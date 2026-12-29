@@ -13,6 +13,9 @@ pub struct WhoAmI {
     /// `read` or `write`.
     pub scope: String,
     pub token: TokenFacts,
+    /// Older servers do not advertise an append limit.
+    #[serde(default)]
+    pub max_write_body_bytes: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
