@@ -1067,6 +1067,7 @@ version = "0.0.1"
 dependencies = [
  "apple-native-keyring-store",
  "base64",
+ "flate2",
  "getrandom 0.4.4",
  "keyring-core",
  "serde",
@@ -1547,6 +1548,9 @@ dependencies = [
 [[package]]
 name = "test-server"
 version = "0.0.1"
+dependencies = [
+ "flate2",
+]
 
 [[package]]
 name = "time"
