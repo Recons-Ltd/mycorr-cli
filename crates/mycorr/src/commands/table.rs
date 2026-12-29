@@ -1,3 +1,4 @@
+use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::process::ExitCode;
@@ -5,7 +6,7 @@ use std::process::ExitCode;
 use clap::ValueEnum;
 use mycorr_api::error::{ApiError, ErrorClass};
 use mycorr_api::table;
-use mycorr_data::{Append as Rows, Format, Import as TableFile};
+use mycorr_data::{Append as Rows, Format, Header, Import as TableFile};
 use serde::Serialize;
 use tempfile::NamedTempFile;
 
@@ -45,11 +46,19 @@ struct Appended<'a> {
     name: String,
     dry_run: bool,
     rows: u64,
-    saves: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    duplicates_skipped: Option<u64>,
+    load_id: Option<String>,
+    /// The version of the table that holds the rows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<u64>,
     /// The table's columns that the file does not have.
-    not_in_file: Vec<String>,
+    not_in_file: Vec<Missing>,
+}
+
+#[derive(Serialize)]
+struct Missing {
+    id: String,
+    name: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -96,7 +105,12 @@ impl Session {
                     ExportFormat::Csv => Format::Csv,
                     ExportFormat::Parquet => Format::Parquet,
                 };
-                mycorr_data::export(stream, file.as_file(), format, &info.columns)
+                let header = if args.column_ids {
+                    Header::Ids
+                } else {
+                    Header::Names
+                };
+                mycorr_data::export(stream, file.as_file(), format, header, &info.columns)
             })
             .map_err(|e| match e.code.as_str() {
                 // The server sends nothing at all, not even the columns.
@@ -144,24 +158,10 @@ impl Session {
         // A refused upload only learns why once it is all sent, so ask first.
         let limits = table::check_upload(client, &args.model, &name, &args.key)
             .map_err(session::explain_rejection)?;
-        let mut stream = tempfile::tempfile().map_err(|e| ApiError {
-            status: None,
-            code: "write_failed".into(),
-            message: format!("no temporary file could be made: {e}"),
-            hint: None,
-            class: ErrorClass::Other,
-        })?;
+        let mut stream = temporary_stream()?;
         let rows = file
             .write_stream(&mut stream, limits.max_bytes)
-            .map_err(|e| match e.code.as_str() {
-                "upload_too_large" if limits.limit_kind == "storage_quota" => ApiError {
-                    code: "storage_quota_exceeded".into(),
-                    message: "the table is larger than the storage your org has left".into(),
-                    hint: None,
-                    ..e
-                },
-                _ => e,
-            })?;
+            .map_err(|e| explain_limit(e, &limits))?;
         let created = table::upload(client, &args.model, &name, &args.key, &stream)
             .map_err(session::explain_rejection)?;
 
@@ -188,62 +188,79 @@ impl Session {
     fn append(&mut self, args: &Append) -> Result<ExitCode, ApiError> {
         check_table_id(&args.table)?;
         check_model_id(&args.model)?;
-        let json = self.json;
-        let file = Rows::open(&args.file)?;
-        let client = self.signed_in(args.org.as_deref(), &args.host)?;
-        let info =
-            table::info(client, &args.table, "latest").map_err(session::explain_rejection)?;
-        let host = mycorr_api::whoami::fetch(client).map_err(session::explain_rejection)?;
-        let prepared = file.prepare(&info, args.skip, host.max_write_body_bytes)?;
-        let total = prepared.total;
-        if args.skip > total {
+        if let Some(id) = args.load_id.as_ref().filter(|id| !is_id(id, "load-")) {
             return Err(usage(
-                "skip_too_large",
-                format!("the file has {total} rows, and --skip is {}", args.skip),
-                "leave out --skip to start from the first row",
+                "invalid_load_id",
+                format!("`{id}` is not a load id"),
+                "a load id is `load-` and a UUID",
             ));
         }
-        if !args.dry_run {
-            let mut done = args.skip;
-            prepared.send(|rows, next| {
-                table::append(client, &args.model, &args.table, rows).map_err(|e| {
-                    stopped(
-                        session::explain_refused_write(e),
-                        args.skip,
-                        done,
-                        next,
-                        prepared.duplicates > 0,
-                    )
-                })?;
-                if prepared.saves > 1 {
-                    let text = format!(
-                        "added {} rows through file row {next} of {total}",
-                        rows.len()
-                    );
-                    output::notice(json, &text);
-                }
-                done = next;
-                Ok(())
-            })?;
+        let file = Rows::open(&args.file)?;
+        let in_file = file.columns();
+
+        let client = self.signed_in(args.org.as_deref(), &args.host)?;
+        let host = mycorr_api::whoami::fetch(client).map_err(session::explain_rejection)?;
+        if !host.table_loads {
+            return Err(ApiError {
+                status: None,
+                code: "loads_not_enabled".into(),
+                message: "this Mycorr server does not take files into existing tables yet".into(),
+                hint: None,
+                class: ErrorClass::Other,
+            });
         }
+        let info =
+            table::info(client, &args.table, "latest").map_err(session::explain_rejection)?;
+        let limits = table::check_load(client, &args.model, &args.table)
+            .map_err(session::explain_rejection)?;
+        let stream = temporary_stream()?;
+        let written = file
+            .write_stream(&info, &stream, limits.max_bytes)
+            .map_err(|e| explain_limit(e, &limits))?;
+        let load = table::Load {
+            id: args
+                .load_id
+                .clone()
+                .unwrap_or_else(|| format!("load-{}", uuid::Uuid::new_v4())),
+            rows: written.rows,
+            sha256: written.sha256,
+        };
+        let version = if args.dry_run || load.rows == 0 {
+            None
+        } else {
+            let is_repeat = args.load_id.is_some();
+            let version = table::load(client, &args.model, &args.table, &load, &stream, is_repeat);
+            Some(version.map_err(session::explain_rejection)?)
+        };
+
+        let missing = info.columns.into_iter();
+        let missing = missing.filter(|(id, _)| !in_file.contains(id));
+        let mut not_in_file: Vec<_> = missing
+            .map(|(id, column)| Missing {
+                id,
+                name: column.name,
+            })
+            .collect();
+        not_in_file.sort_unstable_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
         let result = Appended {
             table_id: &args.table,
             model_id: &args.model,
             name: info.name,
             dry_run: args.dry_run,
-            rows: total - args.skip - prepared.duplicates,
-            saves: prepared.saves,
-            duplicates_skipped: (prepared.duplicates > 0).then_some(prepared.duplicates),
-            not_in_file: prepared.not_in_file,
+            rows: load.rows,
+            load_id: version.map(|_| load.id),
+            version,
+            not_in_file,
         };
-        Ok(output::emit(json, &result, |r| {
+        Ok(output::emit(self.json, &result, |r| {
             let verb = if r.dry_run { "Would add" } else { "Added" };
-            let mut text = format!("{verb} {} rows to {} in {} saves", r.rows, r.name, r.saves);
-            if let Some(count) = r.duplicates_skipped {
-                text.push_str(&format!("\nIdentical rows skipped: {count}"));
-            }
+            let mut text = format!("{verb} {} rows to {}", r.rows, r.name);
             if !r.not_in_file.is_empty() {
-                text.push_str(&format!("\nNot in the file: {}", r.not_in_file.join(", ")));
+                let names = r.not_in_file.iter();
+                let names: Vec<_> = names
+                    .map(|m| m.name.as_ref().unwrap_or(&m.id).as_str())
+                    .collect();
+                text.push_str(&format!("\nNot in the file: {}", names.join(", ")));
             }
             text
         }))
@@ -267,43 +284,26 @@ impl Session {
     }
 }
 
-/// Says how far a load that began after `skip` rows got, when the save of the
-/// rows after `done`, up to `next`, failed.
-fn stopped(e: ApiError, skip: u64, done: u64, next: u64, deduplicated: bool) -> ApiError {
-    let first = done + 1;
-    let rows = if deduplicated {
-        "rows after removing keyed duplicates in file range"
-    } else {
-        "rows"
-    };
-    let (state, hint) = match e.code.as_str() {
-        "outcome_unknown" => (
-            format!("{rows} {first} to {next} may or may not be in"),
-            format!(
-                "check the table before retrying. If the save succeeded, resume with --skip {next}. \
-                 Only if it failed, resume with --skip {done}. Retrying an uncertain save can add duplicates"
-            ),
-        ),
-        _ if done > skip => (
-            format!("{rows} {} to {done} were added", skip + 1),
-            format!("once that is solved, go on with --skip {done}"),
-        ),
-        "unique_violation" => (
-            "no row was added".into(),
-            format!(
-                "if an earlier run added all of {rows} {first} to {next}, go past them with \
-                 --skip {next}"
-            ),
-        ),
-        _ => return e,
-    };
-    let hint = match e.hint {
-        Some(first) => format!("{first}; {hint}"),
-        None => hint,
-    };
+/// Private, and gone once it is closed.
+fn temporary_stream() -> Result<File, ApiError> {
+    tempfile::tempfile().map_err(|e| ApiError {
+        status: None,
+        code: "write_failed".into(),
+        message: format!("no temporary file could be made: {e}"),
+        hint: None,
+        class: ErrorClass::Other,
+    })
+}
+
+/// Names the org's storage when that is what set the limit.
+fn explain_limit(e: ApiError, limits: &table::UploadLimits) -> ApiError {
+    if e.code != "upload_too_large" || limits.limit_kind != "storage_quota" {
+        return e;
+    }
     ApiError {
-        message: format!("{}; {state}", e.message),
-        hint: Some(hint),
+        code: "storage_quota_exceeded".into(),
+        message: "the table is larger than the storage your org has left".into(),
+        hint: None,
         ..e
     }
 }

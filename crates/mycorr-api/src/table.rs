@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::Read;
+use std::thread;
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -15,21 +17,6 @@ pub struct TableInfo {
     pub name: String,
     pub active_rows: u64,
     pub columns: HashMap<String, Column>,
-    #[serde(default)]
-    pub unique_keys: Vec<UniqueKey>,
-}
-
-/// Columns, by id, that no two rows share all the values of. A row with an
-/// empty cell in one of them is not held to it.
-#[derive(Debug, Clone, Deserialize)]
-pub struct UniqueKey {
-    pub columns: Vec<String>,
-    /// The primary key, whose columns are never empty.
-    #[serde(default)]
-    pub primary: bool,
-    /// Text is compared in lowercase.
-    #[serde(default)]
-    pub ignore_case: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -39,9 +26,6 @@ pub struct Column {
     /// `None` when not categorical, or from a server older than the field.
     #[serde(default)]
     pub categories: Option<BTreeMap<u32, String>>,
-    /// `None` from a server older than the field.
-    #[serde(default)]
-    pub is_nullable: Option<bool>,
 }
 
 /// # Errors
@@ -161,20 +145,95 @@ fn is_unclear(e: &ApiError) -> bool {
         || e.status.is_some_and(|s| s >= 500)
 }
 
-/// Adds rows in one save: all of them or none. Each is `{"cells": {id: value}}`.
+/// Rows for a table that exists. The server adds the rows of an `id` once,
+/// however often they are sent, for 24 hours.
+#[derive(Debug, Clone)]
+pub struct Load {
+    /// `load-` and a UUID.
+    pub id: String,
+    pub rows: u64,
+    /// Of the whole stream, in hex.
+    pub sha256: String,
+}
+
+/// Asks whether a load would be taken, sending and adding nothing.
+///
+/// # Errors
+/// When the server refuses or cannot be reached.
+pub fn check_load(client: &Client, model: &str, table: &str) -> Result<UploadLimits, ApiError> {
+    let door = load_path(model, table);
+    client.post_form(&format!("{door}?dry_run=true"), &[])
+}
+
+/// How long to wait before a load is sent again, and so how often.
+const RESEND_AFTER: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(4)];
+
+/// Adds the rows of an uncompressed Arrow stream in one save: all or none.
+/// Returns the version that holds them.
+///
+/// `is_repeat` says that this load was sent before.
 ///
 /// # Errors
 /// When the server refuses. `outcome_unknown` means the rows may be in.
-pub fn append(client: &Client, model: &str, table: &str, rows: &[Value]) -> Result<(), ApiError> {
-    let operation = json!({ "op": "commit_rows", "add": rows });
-    write(client, model, table, &operation).map_err(|e| match is_unclear(&e) {
-        true => ApiError {
+pub fn load(
+    client: &Client,
+    model: &str,
+    table: &str,
+    load: &Load,
+    stream: &File,
+    is_repeat: bool,
+) -> Result<u64, ApiError> {
+    #[derive(Deserialize)]
+    struct Loaded {
+        version: u64,
+    }
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("load_id", &load.id)
+        .append_pair("rows", &load.rows.to_string())
+        .append_pair("sha256", &load.sha256)
+        .finish();
+    let door = format!("{}?{query}", load_path(model, table));
+    let send = |is_repeat: bool| -> Result<Loaded, ApiError> {
+        if is_repeat {
+            // The server answers for rows that are in before it reads the body, and that
+            // answer is lost while a large one is still being sent. So ask without one.
+            match client.post_form(&door, &[]) {
+                Err(e) if !matches!(&*e.code, "load_id_reused" | "load_outcome_unknown") => {}
+                known => return known,
+            }
+        }
+        client.post_file(&door, "application/vnd.apache.arrow.stream", stream)
+    };
+    let mut waits = RESEND_AFTER.iter();
+    let mut answer = send(is_repeat);
+    while let Err(e) = &answer {
+        // Another save came between, or a column was added.
+        let is_overtaken = matches!(&*e.code, "version_conflict" | "columns_not_stored");
+        let Some(wait) = waits.next().filter(|_| is_overtaken || is_unclear(e)) else {
+            break;
+        };
+        thread::sleep(*wait);
+        answer = send(true);
+    }
+    answer.map(|loaded| loaded.version).map_err(|e| {
+        if !is_unclear(&e) {
+            return e;
+        }
+        ApiError {
             code: "outcome_unknown".into(),
+            message: format!("the rows may or may not have been added: {}", e.message),
+            hint: Some(format!(
+                "run the same command with `--load-id {}` within 24 hours; it adds the rows only if they are not in",
+                load.id
+            )),
             class: ErrorClass::Other,
             ..e
-        },
-        false => e,
+        }
     })
+}
+
+fn load_path(model: &str, table: &str) -> String {
+    format!("/server/api/model/{model}/tables/{table}/rows")
 }
 
 /// Moves a table to the trash. One that is already there is refused.

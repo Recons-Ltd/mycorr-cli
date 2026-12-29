@@ -11,7 +11,7 @@ use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchReader};
 use arrow_ipc::reader::{FileReader, StreamReader};
 use arrow_ipc::writer::StreamWriter;
 use arrow_row::{RowConverter, SortField};
-use arrow_schema::{ArrowError, DataType};
+use arrow_schema::{ArrowError, DataType, Schema};
 use mycorr_api::error::{ApiError, ErrorClass};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReader;
 
@@ -67,26 +67,41 @@ impl Import {
     /// the key is empty or repeats.
     pub fn write_stream(self, out: impl Write + Seek, max_bytes: u64) -> Result<u64, ApiError> {
         let schema = self.batches.schema();
-        // Compression is off: the server refuses a compressed stream.
-        let mut writer = StreamWriter::try_new(BufWriter::new(out), &schema).map_err(unwritten)?;
         let mut check = KeyCheck::new(self.key, &self.batches);
-        let mut rows = 0;
-        for batch in self.batches {
+        let batches = self.batches.map(|batch| {
             let batch = batch.map_err(unreadable)?;
             check.add(&batch)?;
-            for piece in pieces(&batch) {
-                let piece = piece.map_err(unwritten)?;
-                writer.write(&piece).map_err(unwritten)?;
-                within(writer.get_mut(), max_bytes)?;
-            }
-            rows += batch.num_rows() as u64;
-        }
-        writer.finish().map_err(unwritten)?;
-        within(writer.get_mut(), max_bytes)?;
-        writer.get_mut().flush().map_err(unwritten)?;
+            Ok(batch)
+        });
+        let rows = write_stream(&schema, batches, out, max_bytes)?;
         check.finish()?;
         Ok(rows)
     }
+}
+
+/// Writes the stream an upload sends, and returns how many rows it has.
+pub(crate) fn write_stream(
+    schema: &Schema,
+    batches: impl Iterator<Item = Result<RecordBatch, ApiError>>,
+    out: impl Write + Seek,
+    max_bytes: u64,
+) -> Result<u64, ApiError> {
+    // Compression is off: the server refuses a compressed stream.
+    let mut writer = StreamWriter::try_new(BufWriter::new(out), schema).map_err(unwritten)?;
+    let mut rows = 0;
+    for batch in batches {
+        let batch = batch?;
+        for piece in pieces(&batch) {
+            let piece = piece.map_err(unwritten)?;
+            writer.write(&piece).map_err(unwritten)?;
+            within(writer.get_mut(), max_bytes)?;
+        }
+        rows += batch.num_rows() as u64;
+    }
+    writer.finish().map_err(unwritten)?;
+    within(writer.get_mut(), max_bytes)?;
+    writer.get_mut().flush().map_err(unwritten)?;
+    Ok(rows)
 }
 
 /// The rows of a Parquet file or either Arrow layout, told apart by content.

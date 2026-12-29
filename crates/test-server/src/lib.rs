@@ -6,15 +6,13 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
-use flate2::read::GzDecoder;
-
 #[derive(Debug, Clone)]
 pub struct Request {
     pub method: String,
     pub path: String,
     /// Names are lowercase.
     pub headers: HashMap<String, String>,
-    /// The body as text, unpacked when it came as gzip, with anything else replaced.
+    /// The body as text, with anything else replaced.
     pub body: String,
     /// The body as it was sent.
     pub bytes: Vec<u8>,
@@ -129,18 +127,11 @@ fn read(stream: &TcpStream) -> Option<Request> {
         .unwrap_or(0);
     let mut body = vec![0; length];
     reader.read_exact(&mut body).ok()?;
-    let mut unpacked = Vec::new();
-    let text = if headers.get("content-encoding").is_some_and(|e| e == "gzip") {
-        GzDecoder::new(&body[..]).read_to_end(&mut unpacked).ok()?;
-        &unpacked
-    } else {
-        &body
-    };
     Some(Request {
         method,
         path,
         headers,
-        body: String::from_utf8_lossy(text).into_owned(),
+        body: String::from_utf8_lossy(&body).into_owned(),
         bytes: body,
     })
 }

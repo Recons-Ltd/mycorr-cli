@@ -13,9 +13,10 @@ pub struct WhoAmI {
     /// `read` or `write`.
     pub scope: String,
     pub token: TokenFacts,
-    /// Older servers do not advertise an append limit.
+    /// Whether rows can be loaded into an existing table. A server older than
+    /// the field has no such door.
     #[serde(default)]
-    pub max_write_body_bytes: Option<usize>,
+    pub table_loads: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
