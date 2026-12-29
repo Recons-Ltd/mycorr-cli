@@ -1,11 +1,13 @@
 //! HTTP to one Mycorr host, with every failure turned into an [`ApiError`].
 
 use std::fs::File;
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, Write};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -139,11 +141,17 @@ impl Client {
     ) -> Result<T, ApiError> {
         let url = self.url(url)?;
         // `send_json` would indent it, and the server counts every byte.
-        let body = serde_json::to_vec(body).expect("a request body always serializes");
+        let mut body = serde_json::to_vec(body).expect("a request body always serializes");
+        // Small ones stay plain: the server treats every compressed write as a large one.
+        let is_large = body.len() > 2 * 1024 * 1024 && url.path().ends_with("/write");
+        if is_large {
+            body = gzip(&body);
+        }
         self.send(|| {
             let mut request = self.post(&url).content_type("application/json");
-            if body.len() > 2 * 1024 * 1024 && url.path().ends_with("/write") {
+            if is_large {
                 request = request
+                    .header("content-encoding", "gzip")
                     .config()
                     .timeout_connect(Some(TIMEOUT))
                     .timeout_global(Some(Duration::from_secs(300)))
@@ -288,6 +296,14 @@ impl Client {
         }
         Ok(response)
     }
+}
+
+fn gzip(body: &[u8]) -> Vec<u8> {
+    let mut packed = GzEncoder::new(Vec::new(), Compression::fast());
+    packed
+        .write_all(body)
+        .and_then(|()| packed.finish())
+        .expect("memory takes every byte")
 }
 
 fn text(response: &mut http::Response<ureq::Body>) -> Result<String, ApiError> {
@@ -448,6 +464,21 @@ mod tests {
             r#"{"error":"egress_quota_exceeded","retry_after_secs":900000}"#,
         );
         assert_eq!(e.class, ErrorClass::Limit);
+    }
+
+    #[test]
+    fn only_a_large_write_is_compressed() {
+        let server = TestServer::start(|_| Response::new(200, r#"{"id":1}"#));
+        let client = client(&server);
+        let (large, small) = ("a".repeat(3 << 20), "a".repeat(1 << 20));
+        for (path, body) in [("/write", &large), ("/write", &small), ("/x", &large)] {
+            let _: Thing = client.post_json(path, body).unwrap();
+        }
+        let seen = server.requests();
+        let encoding = |i: usize| seen[i].headers.get("content-encoding").map(String::as_str);
+        assert_eq!([0, 1, 2].map(encoding), [Some("gzip"), None, None]);
+        assert!(seen[0].bytes.len() < 100_000, "{}", seen[0].bytes.len());
+        assert_eq!(seen[0].body, format!("\"{large}\""));
     }
 
     #[test]
