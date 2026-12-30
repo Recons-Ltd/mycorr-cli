@@ -1056,9 +1056,11 @@ dependencies = [
  "parquet",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "test-server",
  "url",
+ "uuid",
 ]
 
 [[package]]
@@ -1067,7 +1069,6 @@ version = "0.0.1"
 dependencies = [
  "apple-native-keyring-store",
  "base64",
- "flate2",
  "getrandom 0.4.4",
  "keyring-core",
  "serde",
@@ -1085,7 +1086,6 @@ name = "mycorr-data"
 version = "0.0.1"
 dependencies = [
  "arrow-array",
- "arrow-buffer",
  "arrow-cast",
  "arrow-csv",
  "arrow-ipc",
@@ -1093,11 +1093,9 @@ dependencies = [
  "arrow-schema",
  "mycorr-api",
  "parquet",
- "serde",
  "serde_json",
  "sha2",
  "tempfile",
- "uuid",
 ]
 
 [[package]]
@@ -1548,9 +1546,6 @@ dependencies = [
 [[package]]
 name = "test-server"
 version = "0.0.1"
-dependencies = [
- "flate2",
-]
 
 [[package]]
 name = "time"
@@ -1701,6 +1696,9 @@ name = "uuid"
 version = "1.30.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "22fba122fa19a06b197404c06a270ca3f71336b6be37e3caacbb1f8060bd844b"
+dependencies = [
+ "getrandom 0.4.4",
+]
 
 [[package]]
 name = "version_check"

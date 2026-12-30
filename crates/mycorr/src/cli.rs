@@ -89,7 +89,7 @@ pub struct Login {
 pub enum Table {
     /// Save a table as a CSV or Parquet file.
     #[command(
-        after_help = "Examples:\n  mycorr table export tab-0199... --output sales.csv\n  mycorr table export tab-0199... --output sales.parquet --at 2"
+        after_help = "Examples:\n  mycorr table export tab-0199... --output sales.csv\n  mycorr table export tab-0199... --output sales.parquet --at 2\n  mycorr table export tab-0199... --output sales.parquet --column-ids"
     )]
     Export(Export),
     /// Create a table in a model from a Parquet or Arrow file.
@@ -99,9 +99,10 @@ pub enum Table {
     Import(Import),
     /// Add the rows of a Parquet or Arrow file to a table.
     ///
-    /// If a row fills a unique key of the table, identical copies are skipped
-    /// and conflicting values stop the upload. Otherwise every copy is kept,
-    /// so running the same file again can add those rows again.
+    /// The file names its columns by column id, never by name. A Parquet file
+    /// from `mycorr table export --column-ids` does. All rows are added in one
+    /// save, or none. Running the same file again adds its rows again, unless
+    /// the table has a unique key, which refuses them.
     #[command(
         after_help = "Examples:\n  mycorr table append tab-0199... sales.parquet --model mod-0199... --dry-run\n  mycorr table append tab-0199... sales.parquet --model mod-0199..."
     )]
@@ -124,6 +125,9 @@ pub struct Export {
     /// A version number or a checkpoint's name.
     #[arg(long, default_value = "latest", value_parser = NonEmptyStringValueParser::new())]
     pub at: String,
+    /// Name the columns by id, as `mycorr table append` takes them.
+    #[arg(long)]
+    pub column_ids: bool,
     /// Replace the file if it exists.
     #[arg(long)]
     pub force: bool,
@@ -160,17 +164,19 @@ pub struct Import {
 pub struct Append {
     /// The table's id, which starts with `tab-`.
     pub table: String,
-    /// The file to read. Its columns are matched to the table's by name.
+    /// The file to read. Its columns are named by column id.
     pub file: PathBuf,
     /// The id of the model the table is in, which starts with `mod-`.
     #[arg(long)]
     pub model: String,
-    /// Check the file and say what would be added, without adding it.
+    /// Check the columns, their types and the size, without adding any row.
+    /// Keys, required cells and other values are checked only when adding.
     #[arg(long)]
     pub dry_run: bool,
-    /// Resume after this many original file rows, counting duplicates too.
-    #[arg(long, value_name = "ROWS", default_value_t = 0)]
-    pub skip: u64,
+    /// The id of a load to send again: `load-` and a UUID. Its rows are added
+    /// once, however often the same file is sent with it within 24 hours.
+    #[arg(long)]
+    pub load_id: Option<String>,
     /// An org's id or exact name. The default org when left out.
     #[arg(long, env = "MYCORR_ORG")]
     pub org: Option<String>,

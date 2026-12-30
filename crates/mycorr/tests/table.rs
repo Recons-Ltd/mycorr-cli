@@ -135,6 +135,17 @@ fn a_csv_export_writes_the_file_and_says_what_it_did() {
 }
 
 #[test]
+fn an_export_can_name_its_columns_by_id() {
+    let s = Setup::new(Response::new(200, rows()));
+    let out = s.export(&["-o", "cities.csv", "--column-ids"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        std::fs::read_to_string(s.file("cities.csv")).unwrap(),
+        "col-1\nTunis\nLeeds\n"
+    );
+}
+
+#[test]
 fn a_parquet_export_at_a_version_number() {
     let s = Setup::new(Response::new(200, rows()));
     let out = s.export(&["-o", "cities.PARQUET", "--at", "12"]);

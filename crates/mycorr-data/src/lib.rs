@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufReader, Read, Write};
 use std::sync::Arc;
 
+use arrow_array::builder::{ListBuilder, StringBuilder};
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt32Type;
 use arrow_array::{ArrayRef, RecordBatch, StringArray};
@@ -16,7 +17,7 @@ use mycorr_api::error::{ApiError, ErrorClass};
 use mycorr_api::table::Column;
 use parquet::arrow::ArrowWriter;
 
-pub use append::Append;
+pub use append::{Append, Load};
 pub use import::Import;
 
 /// The server adds this to every stream. It is not one of the table's columns.
@@ -30,6 +31,14 @@ pub enum Format {
     Parquet,
 }
 
+/// What the file calls the table's columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Header {
+    Names,
+    /// Column ids, which is what an append takes.
+    Ids,
+}
+
 /// Writes the table to `out` and returns how many rows it had.
 ///
 /// # Errors
@@ -38,6 +47,7 @@ pub fn export(
     input: impl Read,
     out: impl Write + Send,
     format: Format,
+    header: Header,
     columns: &HashMap<String, Column>,
 ) -> Result<u64, ApiError> {
     let mut input = Tail {
@@ -48,7 +58,7 @@ pub fn export(
     // end marker is checked here.
     let mut batches = StreamReader::try_new(&mut input, None).map_err(incomplete)?;
     let received = batches.schema();
-    let plan = plan(&received, format, columns)?;
+    let plan = plan(&received, format, header, columns)?;
     let schema: SchemaRef = Arc::new(Schema::new(
         plan.iter().map(|c| c.field.clone()).collect::<Vec<_>>(),
     ));
@@ -132,6 +142,7 @@ struct Planned<'a> {
 enum Shape<'a> {
     AsIs,
     Labels(&'a BTreeMap<u32, String>),
+    LabelList(&'a BTreeMap<u32, String>),
     JsonList,
     Micros,
     /// Parquet has no timestamps in seconds and would store plain numbers.
@@ -141,6 +152,7 @@ enum Shape<'a> {
 fn plan<'a>(
     schema: &Schema,
     format: Format,
+    header: Header,
     columns: &'a HashMap<String, Column>,
 ) -> Result<Vec<Planned<'a>>, ApiError> {
     schema
@@ -160,7 +172,11 @@ fn plan<'a>(
             let name = column.name.as_ref().unwrap_or(id);
             let shape = match (field.data_type(), &column.categories) {
                 (DataType::List(item), Some(labels)) if *item.data_type() == DataType::UInt32 => {
-                    Shape::Labels(labels)
+                    // Joined labels do not append back: a label can hold a comma.
+                    match (format, header) {
+                        (Format::Parquet, Header::Ids) => Shape::LabelList(labels),
+                        _ => Shape::Labels(labels),
+                    }
                 }
                 _ if column.data_type == "Categorical" => {
                     return Err(ApiError {
@@ -185,12 +201,20 @@ fn plan<'a>(
             let data_type = match &shape {
                 Shape::AsIs => field.data_type().clone(),
                 Shape::Labels(_) | Shape::JsonList => DataType::Utf8,
+                Shape::LabelList(_) => DataType::new_list(DataType::Utf8, true),
                 Shape::Micros => DataType::Int64,
                 Shape::Millis(millis) => millis.clone(),
             };
             Ok(Planned {
                 index,
-                field: Field::new(name, data_type, true),
+                field: Field::new(
+                    match header {
+                        Header::Names => name,
+                        Header::Ids => id,
+                    },
+                    data_type,
+                    true,
+                ),
                 shape,
             })
         })
@@ -206,18 +230,28 @@ impl Shape<'_> {
                 let micros = arrow_cast::cast(array, &DataType::Duration(TimeUnit::Microsecond))?;
                 arrow_cast::cast(&micros, &DataType::Int64)?
             }
-            Self::Labels(labels) => text_of_lists(array, |codes| {
-                let label = |code| labels.get(&code).map_or("", String::as_str);
-                let codes = codes.as_primitive::<UInt32Type>();
-                let names: Vec<_> = codes.iter().flatten().map(label).collect();
-                names.join(", ")
-            }),
+            Self::Labels(labels) => {
+                text_of_lists(array, |codes| labels_of(&codes, labels).join(", "))
+            }
+            Self::LabelList(labels) => {
+                let mut lists = ListBuilder::new(StringBuilder::new());
+                for codes in array.as_list::<i32>().iter() {
+                    lists.append_option(codes.map(|c| labels_of(&c, labels).into_iter().map(Some)));
+                }
+                Arc::new(lists.finish())
+            }
             Self::JsonList => text_of_lists(array, |values| {
                 let values: Vec<_> = values.as_string::<i32>().iter().collect();
                 serde_json::json!(values).to_string()
             }),
         })
     }
+}
+
+fn labels_of<'a>(codes: &ArrayRef, labels: &'a BTreeMap<u32, String>) -> Vec<&'a str> {
+    let label = |code| labels.get(&code).map_or("", String::as_str);
+    let codes = codes.as_primitive::<UInt32Type>();
+    codes.iter().flatten().map(label).collect()
 }
 
 fn text_of_lists(array: &ArrayRef, text: impl Fn(ArrayRef) -> String) -> ArrayRef {
@@ -247,7 +281,8 @@ fn incomplete(why: impl std::fmt::Display) -> ApiError {
 
 #[cfg(test)]
 mod tests {
-    use arrow_array::builder::{ListBuilder, StringBuilder, UInt32Builder};
+    use arrow_array::Array as _;
+    use arrow_array::builder::UInt32Builder;
     use arrow_array::{
         DurationMicrosecondArray, Int64Array, TimestampMicrosecondArray, TimestampSecondArray,
     };
@@ -262,7 +297,6 @@ mod tests {
             data_type: data_type.into(),
             categories: (data_type == "Categorical")
                 .then(|| categories.iter().map(|(i, l)| (*i, (*l).into())).collect()),
-            is_nullable: None,
         }
     }
 
@@ -332,7 +366,7 @@ mod tests {
         let (stream, columns) = table();
         let mut out = Vec::new();
         assert_eq!(
-            export(&stream[..], &mut out, Format::Csv, &columns).unwrap(),
+            export(&stream[..], &mut out, Format::Csv, Header::Names, &columns).unwrap(),
             4
         );
         let first = "\"x,\"\"y\"\"\",France,\"[\"\"a, b\"\",\"\"c\"\"]\",1500000,1970-01-01T00:00:00,1970-01-01T00:00:01\n";
@@ -352,6 +386,7 @@ mod tests {
             &stream[..],
             file.try_clone().unwrap(),
             Format::Parquet,
+            Header::Names,
             &columns,
         )
         .unwrap();
@@ -380,12 +415,84 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_file_named_by_id_keeps_each_label_apart() {
+        let (stream, columns) = table();
+        let file = tempfile::tempfile().unwrap();
+        let out = file.try_clone().unwrap();
+        export(&stream[..], out, Format::Parquet, Header::Ids, &columns).unwrap();
+        let mut batches = ParquetRecordBatchReader::try_new(file, 100).unwrap();
+        let batch = batches.next().unwrap().unwrap();
+        let schema = batch.schema();
+        let names: Vec<_> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+        assert_eq!(
+            names,
+            ["col-1", "col-2", "col-3", "col-4", "col-5", "col-6"]
+        );
+        let countries = batch.column(1).as_list::<i32>();
+        let both = countries.value(1);
+        assert!(
+            both.as_string::<i32>()
+                .iter()
+                .eq([Some("Spain"), Some("France")])
+        );
+        assert!(countries.is_null(2));
+
+        let mut csv = Vec::new();
+        export(&stream[..], &mut csv, Format::Csv, Header::Ids, &columns).unwrap();
+        assert!(csv.starts_with(b"col-1,col-2,"));
+    }
+
+    #[test]
+    fn an_export_by_id_can_be_appended_back() {
+        let (stream, columns) = table();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        export(
+            &stream[..],
+            file.as_file(),
+            Format::Parquet,
+            Header::Ids,
+            &columns,
+        )
+        .unwrap();
+        let info = mycorr_api::table::TableInfo {
+            name: "T".into(),
+            active_rows: 4,
+            columns,
+        };
+        let sent = tempfile::tempfile().unwrap();
+        let rows = Append::open(file.path()).unwrap();
+        assert_eq!(rows.write_stream(&info, &sent, u64::MAX).unwrap().rows, 4);
+
+        io::Seek::rewind(&mut &sent).unwrap();
+        let batch = StreamReader::try_new(sent, None)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let text = |at: usize| batch.column(at).as_string::<i32>().value(0).to_owned();
+        assert_eq!(text(0), "x,\"y\"");
+        assert_eq!(text(3), "1500000");
+        assert_eq!(text(4), "1970-01-01T00:00:00");
+        assert_eq!(text(5), "1970-01-01T00:00:01");
+        for (at, items) in [(1, vec!["France"]), (2, vec!["a, b", "c"])] {
+            let list = batch.column(at).as_list::<i32>().value(0);
+            assert!(list.as_string::<i32>().iter().flatten().eq(items));
+        }
+    }
+
     /// The Arrow reader alone takes a stream cut between two batches as whole.
     #[test]
     fn a_stream_cut_anywhere_is_an_error() {
         let (stream, columns) = table();
         for end in 0..stream.len() {
-            let got = export(&stream[..end], io::sink(), Format::Csv, &columns);
+            let got = export(
+                &stream[..end],
+                io::sink(),
+                Format::Csv,
+                Header::Names,
+                &columns,
+            );
             assert_eq!(got.unwrap_err().code, "incomplete_download", "cut at {end}");
         }
     }
@@ -394,7 +501,14 @@ mod tests {
     fn a_category_without_its_labels_is_refused_not_written_as_a_code() {
         let (stream, mut columns) = table();
         columns.get_mut("col-2").unwrap().categories = None;
-        let e = export(&stream[..], io::sink(), Format::Csv, &columns).unwrap_err();
+        let e = export(
+            &stream[..],
+            io::sink(),
+            Format::Csv,
+            Header::Names,
+            &columns,
+        )
+        .unwrap_err();
         assert_eq!(e.code, "category_labels_missing");
         assert!(e.message.contains("Country"), "{}", e.message);
     }
@@ -403,7 +517,14 @@ mod tests {
     fn a_column_added_since_the_names_were_read_is_a_retry() {
         let (stream, mut columns) = table();
         columns.remove("col-3");
-        let e = export(&stream[..], io::sink(), Format::Csv, &columns).unwrap_err();
+        let e = export(
+            &stream[..],
+            io::sink(),
+            Format::Csv,
+            Header::Names,
+            &columns,
+        )
+        .unwrap_err();
         assert_eq!(
             (e.code.as_str(), e.class),
             ("table_changed", ErrorClass::Retry)
@@ -423,7 +544,7 @@ mod tests {
         }
         for format in [Format::Csv, Format::Parquet] {
             let (stream, columns) = table();
-            let e = export(&stream[..], Full, format, &columns).unwrap_err();
+            let e = export(&stream[..], Full, format, Header::Names, &columns).unwrap_err();
             assert_eq!(e.code, "write_failed", "{format:?}");
         }
     }
