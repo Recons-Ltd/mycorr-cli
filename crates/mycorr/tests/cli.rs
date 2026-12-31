@@ -108,7 +108,7 @@ fn commands_json_lists_the_commands_with_schema_version_1() {
 fn commands_prints_one_line_per_command() {
     let out = mycorr(&["commands"]);
     let text = String::from_utf8(out.stdout).unwrap();
-    assert_eq!(text.lines().count(), 11, "{text}");
+    assert_eq!(text.lines().count(), 12, "{text}");
     assert!(text.contains("mycorr version"), "{text}");
     assert!(text.contains("mycorr auth login"), "{text}");
 }

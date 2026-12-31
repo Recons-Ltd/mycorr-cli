@@ -4,12 +4,16 @@ use std::io::Read;
 use std::thread;
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::error::{ApiError, ErrorClass};
 use crate::http::Client;
 use crate::schema::{self, Schema};
+
+/// An update can rewrite whole columns. The server gives that 120 seconds, and
+/// its answer is worth waiting for.
+const UPDATE_TIMEOUT: Duration = Duration::from_secs(150);
 
 /// What a table is called and how to read its stream, which names columns by
 /// id and sends categories as codes.
@@ -300,24 +304,129 @@ fn load_path(model: &str, table: &str) -> String {
     format!("/server/api/model/{model}/tables/{table}/rows")
 }
 
+/// What updating a table to the latest version of its template changes.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TemplateUpdate {
+    /// The table's own version.
+    pub version: u64,
+    pub template_id: String,
+    pub template_name: String,
+    /// The template's version that the table is at.
+    pub applied: u64,
+    pub latest: u64,
+    /// Every change, in words.
+    pub lines: Vec<ChangeLine>,
+    /// Why the table cannot take the update.
+    pub refusal: Option<String>,
+    pub adds: Vec<TemplateColumn>,
+    /// Columns that leave the table with their values.
+    pub drops: Vec<TemplateColumn>,
+    pub cleared: Vec<ClearedCells>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChangeLine {
+    /// `added`, `changed` or `removed`.
+    pub mark: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TemplateColumn {
+    pub column_id: String,
+    pub name: String,
+}
+
+/// The categories a column loses. The update empties the cells that hold them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClearedCells {
+    pub column: String,
+    pub labels: Vec<String>,
+}
+
+/// # Errors
+/// When the table uses no template, the server refuses or cannot be reached.
+pub fn template_update(
+    client: &Client,
+    model: &str,
+    table: &str,
+) -> Result<TemplateUpdate, ApiError> {
+    let door = format!("/server/api/model/{model}/tables/{table}/template");
+    client.get_json(&door).map_err(|e| {
+        // A server without this door does not know the path, and names no reason.
+        if e.code != "http_404" {
+            return e;
+        }
+        ApiError {
+            code: "template_updates_not_supported".into(),
+            message: "this Mycorr server does not take template updates from the CLI yet".into(),
+            class: ErrorClass::Other,
+            ..e
+        }
+    })
+}
+
+/// Makes `update`, as it was shown. The server refuses it when the table or
+/// the template has changed since.
+///
+/// # Errors
+/// When the server refuses. `outcome_unknown` means it may have been made.
+pub fn apply_template_update(
+    client: &Client,
+    model: &str,
+    table: &str,
+    update: &TemplateUpdate,
+) -> Result<(), ApiError> {
+    let operation = json!({
+        "op": "apply_template",
+        "template_id": update.template_id,
+        "update_to": update.latest,
+    });
+    let wait = Some(UPDATE_TIMEOUT);
+    write(client, model, table, Some(update.version), &operation, wait).map_err(|e| {
+        if !is_unclear(&e) {
+            return e;
+        }
+        ApiError {
+            code: "outcome_unknown".into(),
+            message: format!("the table may or may not have been updated: {}", e.message),
+            hint: Some(
+                "run the same command again; it leaves a table that is up to date as it is".into(),
+            ),
+            class: ErrorClass::Other,
+            ..e
+        }
+    })
+}
+
 /// Moves a table to the trash. One that is already there is refused.
 ///
 /// # Errors
 /// When the server refuses, cannot be reached or does not name the table back.
 pub fn delete(client: &Client, model: &str, table: &str) -> Result<(), ApiError> {
     let operation = json!({ "op": "delete_table", "hard": false });
-    write(client, model, table, &operation)
+    write(client, model, table, None, &operation, None)
 }
 
-fn write(client: &Client, model: &str, table: &str, operation: &Value) -> Result<(), ApiError> {
+/// With `expected_version`, only while the table is at that version.
+fn write(
+    client: &Client,
+    model: &str,
+    table: &str,
+    expected_version: Option<u64>,
+    operation: &Value,
+    wait: Option<Duration>,
+) -> Result<(), ApiError> {
     #[derive(Deserialize)]
     struct Written {
         table_id: String,
     }
-    let written: Written = client.post_json(
-        &format!("/server/api/model/{model}/write"),
-        &json!({ "table": table, "operations": [operation] }),
-    )?;
+    let mut request = json!({ "table": table, "operations": [operation] });
+    if let Some(version) = expected_version {
+        request["expected_version"] = version.into();
+    }
+    let written: Written =
+        client.post_json_within(&format!("/server/api/model/{model}/write"), &request, wait)?;
     if written.table_id == table {
         return Ok(());
     }
@@ -343,4 +452,33 @@ fn upload_path(model: &str, name: &str, key: &[String], is_check: bool) -> Strin
         query.append_pair("dry_run", "true");
     }
     format!("/server/api/model/{model}/tables?{}", query.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use test_server::{Response, TestServer};
+
+    use super::*;
+
+    #[test]
+    fn an_update_is_waited_for_longer_than_other_writes() {
+        let server = TestServer::start(|_| {
+            thread::sleep(Duration::from_millis(800));
+            Response::new(200, r#"{"table_id":"tab-1"}"#)
+        });
+        let client = Client::with_timeout(server.url(), "1", Duration::from_millis(200)).unwrap();
+        let update: TemplateUpdate = serde_json::from_value(json!({
+            "version": 12, "template_id": "tmpl-1", "template_name": "Invoice",
+            "applied": 2, "latest": 5, "lines": [], "refusal": null,
+            "adds": [], "drops": [], "cleared": [],
+        }))
+        .unwrap();
+
+        assert_eq!(
+            apply_template_update(&client, "mod-1", "tab-1", &update),
+            Ok(())
+        );
+        let e = delete(&client, "mod-1", "tab-1").unwrap_err();
+        assert_eq!(e.code, "network");
+    }
 }

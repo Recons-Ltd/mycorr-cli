@@ -12,7 +12,7 @@ use mycorr_data::{Append as Rows, Format, Header, Upload as TableFile};
 use serde::Serialize;
 use tempfile::NamedTempFile;
 
-use crate::cli::{Append, Create, Delete, Export, ExportFormat, Table, Upload};
+use crate::cli::{Append, Create, Delete, Export, ExportFormat, Table, UpdateTemplate, Upload};
 use crate::commands::session::{self, Session};
 use crate::output;
 
@@ -73,6 +73,24 @@ struct ColumnName {
 }
 
 #[derive(Serialize)]
+struct Updated<'a> {
+    table_id: &'a str,
+    model_id: &'a str,
+    template_id: String,
+    template_name: String,
+    dry_run: bool,
+    /// The template's versions. The same when the table was up to date.
+    from: u64,
+    to: u64,
+    changes: Vec<table::ChangeLine>,
+    new_columns: Vec<ColumnName>,
+    /// Columns that leave the table with their values.
+    deleted_columns: Vec<ColumnName>,
+    /// Columns whose cells with these categories are emptied.
+    emptied: Vec<table::ClearedCells>,
+}
+
+#[derive(Serialize)]
 struct Deleted<'a> {
     table_id: &'a str,
     model_id: &'a str,
@@ -84,6 +102,7 @@ pub fn run(json: bool, table: &Table) -> ExitCode {
         Table::Export(args) => session.export(args),
         Table::Upload(args) => session.upload(args),
         Table::Append(args) => session.append(args),
+        Table::UpdateTemplate(args) => session.update_template(args),
         Table::Delete(args) => session.delete(args),
     })
 }
@@ -339,6 +358,91 @@ impl Session {
         }))
     }
 
+    fn update_template(&mut self, args: &UpdateTemplate) -> Result<ExitCode, ApiError> {
+        check_table_id(&args.table)?;
+        check_model_id(&args.model)?;
+        let client = self.signed_in(args.org.as_deref(), &args.host)?;
+        let update = table::template_update(client, &args.model, &args.table)
+            .map_err(session::explain_rejection)?;
+        let losses = losses(&update);
+        if update.applied != update.latest {
+            if let Some(why) = update.refusal {
+                return Err(ApiError {
+                    status: None,
+                    code: "update_refused".into(),
+                    message: why,
+                    hint: None,
+                    class: ErrorClass::Conflict,
+                });
+            }
+            if !losses.is_empty() && !args.dry_run && !args.allow_data_loss {
+                return Err(ApiError {
+                    status: None,
+                    code: "data_loss".into(),
+                    message: format!("this update {}", losses.join(" and ")),
+                    hint: Some(
+                        "see every change with --dry-run, or pass --allow-data-loss to update"
+                            .into(),
+                    ),
+                    class: ErrorClass::Conflict,
+                });
+            }
+            if !args.dry_run {
+                table::apply_template_update(client, &args.model, &args.table, &update)
+                    .map_err(session::explain_refused_write)?;
+            }
+        }
+        let columns = |columns: Vec<table::TemplateColumn>| {
+            let named = columns.into_iter().map(|c| ColumnName {
+                id: c.column_id,
+                name: Some(c.name),
+            });
+            named.collect()
+        };
+        let result = Updated {
+            table_id: &args.table,
+            model_id: &args.model,
+            template_id: update.template_id,
+            template_name: update.template_name,
+            dry_run: args.dry_run,
+            from: update.applied,
+            to: update.latest,
+            changes: update.lines,
+            new_columns: columns(update.adds),
+            deleted_columns: columns(update.drops),
+            emptied: update.cleared,
+        };
+        Ok(output::emit(self.json, &result, |r| {
+            if r.from == r.to {
+                return format!("Up to date with {} v{}", r.template_name, r.to);
+            }
+            let verb = if r.dry_run { "Would update" } else { "Updated" };
+            let mut text = format!(
+                "{verb} {} from {} v{} to v{}",
+                r.table_id, r.template_name, r.from, r.to
+            );
+            for change in &r.changes {
+                let mark = match change.mark.as_str() {
+                    "added" => '+',
+                    "removed" => '-',
+                    _ => '~',
+                };
+                text.push_str(&format!("\n{mark} {}", change.text));
+            }
+            if r.dry_run && !losses.is_empty() {
+                text.push_str(&format!(
+                    "\nThis {}. It needs --allow-data-loss",
+                    losses.join(" and ")
+                ));
+            }
+            for c in &r.new_columns {
+                let name = c.name.as_deref().unwrap_or("");
+                text.push_str(&format!("\nNew column {}  {name}", c.id));
+            }
+            text
+        }))
+    }
+
     fn delete(&mut self, args: &Delete) -> Result<ExitCode, ApiError> {
         check_table_id(&args.table)?;
         check_model_id(&args.model)?;
@@ -355,6 +459,26 @@ impl Session {
             )
         }))
     }
+}
+
+/// The values an update deletes, each as the end of a sentence about it.
+fn losses(update: &table::TemplateUpdate) -> Vec<String> {
+    let mut losses = Vec::new();
+    if !update.drops.is_empty() {
+        let names: Vec<_> = update.drops.iter().map(|c| c.name.as_str()).collect();
+        losses.push(format!(
+            "deletes these columns with their values: {}",
+            names.join(", ")
+        ));
+    }
+    for c in &update.cleared {
+        losses.push(format!(
+            "empties the {} cells that say {}",
+            c.column,
+            c.labels.join(", ")
+        ));
+    }
+    losses
 }
 
 fn by_name(columns: HashMap<String, table::Column>) -> Vec<ColumnName> {
