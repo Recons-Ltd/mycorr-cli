@@ -1,7 +1,7 @@
 //! Turns a table's Arrow stream into a file people can open, and back.
 
 mod append;
-mod import;
+mod upload;
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufReader, Read, Write};
@@ -18,7 +18,7 @@ use mycorr_api::table::Column;
 use parquet::arrow::ArrowWriter;
 
 pub use append::{Append, Load};
-pub use import::Import;
+pub use upload::Upload;
 
 /// The server adds this to every stream. It is not one of the table's columns.
 const ROW_ID: &str = "_row_id";

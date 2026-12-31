@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use crate::error::{ApiError, ErrorClass};
 use crate::http::Client;
+use crate::schema::{self, Schema};
 
 /// What a table is called and how to read its stream, which names columns by
 /// id and sends categories as codes.
@@ -126,17 +127,80 @@ pub fn upload(
             stream,
         )
         .map_err(|e| {
-            if !is_unclear(&e) || MADE_NO_TABLE.contains(&e.code.as_str()) {
+            if MADE_NO_TABLE.contains(&e.code.as_str()) {
                 return e;
             }
-            ApiError {
-                code: "outcome_unknown".into(),
-                message: format!("the table may or may not have been created: {}", e.message),
-                hint: Some("look for the table in the model before you import it again".into()),
-                class: ErrorClass::Other,
-                ..e
-            }
+            maybe_created(e)
         })
+}
+
+/// Says so when a request that failed may have made its table.
+fn maybe_created(e: ApiError) -> ApiError {
+    if !is_unclear(&e) {
+        return e;
+    }
+    ApiError {
+        code: "outcome_unknown".into(),
+        message: format!("the table may or may not have been created: {}", e.message),
+        hint: Some("look for the table in the model before you try again".into()),
+        class: ErrorClass::Other,
+        ..e
+    }
+}
+
+/// A table made without rows.
+#[derive(Debug, Clone)]
+pub struct Made {
+    pub table_id: String,
+    /// The id and name of each column of the schema, in its order. A
+    /// template's own columns are not among them.
+    pub columns: Vec<(String, String)>,
+}
+
+/// Creates a table without rows in `model`, from a schema, a template or both.
+///
+/// # Errors
+/// When the server refuses. `outcome_unknown` means the table may exist, so
+/// trying again could make a second one.
+pub fn create(
+    client: &Client,
+    model: &str,
+    name: &str,
+    template: Option<&str>,
+    schema: &Schema,
+) -> Result<Made, ApiError> {
+    #[derive(Deserialize)]
+    struct Written {
+        table_id: String,
+        refs: HashMap<String, String>,
+    }
+    // First, since it takes the place of the column a new table starts with.
+    let attach = template.map(|id| json!({ "op": "apply_template", "template_id": id }));
+    let operations: Vec<_> = attach.into_iter().chain(schema.operations()).collect();
+    let mut written: Written = client
+        .post_json(
+            &format!("/server/api/model/{model}/write"),
+            &json!({ "create": true, "name": name, "operations": operations }),
+        )
+        .map_err(maybe_created)?;
+    let columns = schema.names().enumerate().map(|(i, name)| {
+        let id = written.refs.remove(&schema::alias(i));
+        id.map(|id| (id, name.to_owned())).ok_or_else(|| ApiError {
+            status: None,
+            code: "unexpected_response".into(),
+            message: format!(
+                "the table `{}` was created, but the server did not name its column `{name}`",
+                written.table_id
+            ),
+            hint: Some("do not create it again; look at the table".into()),
+            class: ErrorClass::Other,
+        })
+    });
+    let columns = columns.collect::<Result<_, _>>()?;
+    Ok(Made {
+        table_id: written.table_id,
+        columns,
+    })
 }
 
 /// Whether a request that failed this way may have been carried out.

@@ -1,4 +1,4 @@
-//! Drives `mycorr table import` against a local server.
+//! Drives `mycorr table upload` against a local server.
 #![expect(clippy::unwrap_used, reason = "a panic is how a test helper fails")]
 
 use std::fs::File;
@@ -56,14 +56,14 @@ impl Setup {
         Self::new(Response::new(200, LIMITS), Response::new(201, CREATED))
     }
 
-    fn import(&self, args: &[&str]) -> Output {
+    fn upload(&self, args: &[&str]) -> Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_mycorr"));
         for (name, _) in std::env::vars().filter(|(n, _)| n.starts_with("MYCORR_")) {
             command.env_remove(name);
         }
         command
             .current_dir(self.dir.path())
-            .args(["table", "import", "--json"])
+            .args(["table", "upload", "--json"])
             .args(args)
             .env("MYCORR_HOST", self.server.url())
             .env("MYCORR_CONFIG_DIR", self.dir.path().join("config"))
@@ -97,7 +97,7 @@ fn received(request: &Request) -> Vec<RecordBatch> {
 #[test]
 fn a_parquet_file_becomes_a_table() {
     let s = Setup::ready();
-    let out = s.import(&[
+    let out = s.upload(&[
         "cities.parquet",
         "--model",
         "mod-0199a1b2-c3d4-7e5f-8a6b-000000000001",
@@ -160,7 +160,7 @@ fn every_arrow_layout_is_read_whatever_the_file_is_called() {
     w.write(&rows).unwrap();
     w.finish().unwrap();
     for name in ["a.arrow", "b.data", "old.arrow"] {
-        let out = s.import(&[
+        let out = s.upload(&[
             name,
             "--model",
             "mod-0199a1b2-c3d4-7e5f-8a6b-000000000001",
@@ -176,7 +176,7 @@ fn every_arrow_layout_is_read_whatever_the_file_is_called() {
 }
 
 #[test]
-fn a_file_that_cannot_be_imported_is_refused_before_any_request() {
+fn a_file_that_cannot_be_uploaded_is_refused_before_any_request() {
     let s = Setup::ready();
     std::fs::write(s.dir.path().join("a.csv"), "id,City\n1,Tunis\n").unwrap();
     std::fs::write(s.dir.path().join("short.arrow"), [8, 0, 0, 0, 1, 2]).unwrap();
@@ -243,7 +243,7 @@ fn a_file_that_cannot_be_imported_is_refused_before_any_request() {
             "unknown_format",
         ),
     ] {
-        let out = s.import(&args);
+        let out = s.upload(&args);
         assert_eq!(error(&out)["code"], code, "{args:?}");
         assert_eq!(out.status.code(), Some(2), "{args:?}");
     }
@@ -258,7 +258,7 @@ fn a_key_that_repeats_or_is_empty_is_refused_before_the_upload() {
         (vec![Some(1), None], "key_has_blanks"),
     ] {
         parquet(&s.dir.path().join("bad.parquet"), &batch(ids));
-        let out = s.import(&[
+        let out = s.upload(&[
             "bad.parquet",
             "--model",
             "mod-0199a1b2-c3d4-7e5f-8a6b-000000000001",
@@ -268,7 +268,7 @@ fn a_key_that_repeats_or_is_empty_is_refused_before_the_upload() {
         assert_eq!(error(&out)["code"], code);
         assert_eq!(out.status.code(), Some(6), "{out:?}");
         // Without a key, both are ordinary rows.
-        let out = s.import(&[
+        let out = s.upload(&[
             "bad.parquet",
             "--model",
             "mod-0199a1b2-c3d4-7e5f-8a6b-000000000001",
@@ -282,7 +282,7 @@ fn a_key_that_repeats_or_is_empty_is_refused_before_the_upload() {
 fn a_refused_check_sends_no_rows() {
     let refusal = r#"{"error":"insufficient_scope","error_description":"this token cannot write"}"#;
     let s = Setup::new(Response::new(403, refusal), Response::new(201, CREATED));
-    let out = s.import(&[
+    let out = s.upload(&[
         "cities.parquet",
         "--model",
         "mod-0199a1b2-c3d4-7e5f-8a6b-000000000001",
@@ -302,7 +302,7 @@ fn a_file_over_the_limit_sends_no_rows() {
             .replace("1000000", "100")
             .replace("upload_size", kind);
         let s = Setup::new(Response::new(200, limits), Response::new(201, CREATED));
-        let out = s.import(&[
+        let out = s.upload(&[
             "cities.parquet",
             "--model",
             "mod-0199a1b2-c3d4-7e5f-8a6b-000000000001",
@@ -324,7 +324,7 @@ fn a_failure_that_may_have_made_a_table_is_not_safe_to_retry() {
         Response::new(500, r#"{"error":"create_failed"}"#),
     ] {
         let s = Setup::new(Response::new(200, LIMITS), lost);
-        let out = s.import(&[
+        let out = s.upload(&[
             "cities.parquet",
             "--model",
             "mod-0199a1b2-c3d4-7e5f-8a6b-000000000001",
@@ -340,7 +340,7 @@ fn a_failure_that_made_no_table_is_safe_to_retry() {
     for code in ["lookup_failed", "add_to_model_failed"] {
         let failed = Response::new(503, json!({ "error": code }).to_string());
         let s = Setup::new(Response::new(200, LIMITS), failed);
-        let out = s.import(&[
+        let out = s.upload(&[
             "cities.parquet",
             "--model",
             "mod-0199a1b2-c3d4-7e5f-8a6b-000000000001",
@@ -358,7 +358,7 @@ fn the_servers_own_words_about_a_login_are_kept() {
         Response::new(401, body.to_string()),
         Response::new(201, CREATED),
     );
-    let out = s.import(&[
+    let out = s.upload(&[
         "cities.parquet",
         "--model",
         "mod-0199a1b2-c3d4-7e5f-8a6b-000000000001",

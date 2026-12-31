@@ -1,18 +1,29 @@
+use std::collections::HashMap;
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
 use std::process::ExitCode;
 
 use clap::ValueEnum;
 use mycorr_api::error::{ApiError, ErrorClass};
+use mycorr_api::schema::Schema;
 use mycorr_api::table;
-use mycorr_data::{Append as Rows, Format, Header, Import as TableFile};
+use mycorr_data::{Append as Rows, Format, Header, Upload as TableFile};
 use serde::Serialize;
 use tempfile::NamedTempFile;
 
-use crate::cli::{Append, Delete, Export, ExportFormat, Import, Table};
+use crate::cli::{Append, Create, Delete, Export, ExportFormat, Table, Upload};
 use crate::commands::session::{self, Session};
 use crate::output;
+
+#[derive(Serialize)]
+struct Created<'a> {
+    table_id: String,
+    model_id: &'a str,
+    name: &'a str,
+    /// In the schema's order. By name when a template gave some of them.
+    columns: Vec<ColumnName>,
+}
 
 #[derive(Serialize)]
 struct Exported<'a> {
@@ -24,7 +35,7 @@ struct Exported<'a> {
 }
 
 #[derive(Serialize)]
-struct Imported<'a> {
+struct Uploaded<'a> {
     table_id: String,
     model_id: &'a str,
     name: String,
@@ -52,11 +63,11 @@ struct Appended<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     version: Option<u64>,
     /// The table's columns that the file does not have.
-    not_in_file: Vec<Missing>,
+    not_in_file: Vec<ColumnName>,
 }
 
 #[derive(Serialize)]
-struct Missing {
+struct ColumnName {
     id: String,
     name: Option<String>,
 }
@@ -69,14 +80,83 @@ struct Deleted<'a> {
 
 pub fn run(json: bool, table: &Table) -> ExitCode {
     session::run(json, |session| match table {
+        Table::Create(args) => session.create(args),
         Table::Export(args) => session.export(args),
-        Table::Import(args) => session.import(args),
+        Table::Upload(args) => session.upload(args),
         Table::Append(args) => session.append(args),
         Table::Delete(args) => session.delete(args),
     })
 }
 
 impl Session {
+    fn create(&mut self, args: &Create) -> Result<ExitCode, ApiError> {
+        check_model_id(&args.model)?;
+        let template = args.template.as_deref();
+        if let Some(id) = template.filter(|id| !is_id(id, "tmpl-")) {
+            return Err(usage(
+                "invalid_template_id",
+                format!("`{id}` is not a template id"),
+                "a template id starts with `tmpl-`",
+            ));
+        }
+        let schema = match &args.schema {
+            Some(path) => Schema::parse(&read_input(path)?)?,
+            None => Schema::default(),
+        };
+        if template.is_none() && !schema.has_columns() {
+            return Err(usage(
+                "invalid_schema",
+                "the schema has no columns".into(),
+                "give the table at least one column",
+            ));
+        }
+        if template.is_some() && schema.has_rules() {
+            return Err(usage(
+                "invalid_schema",
+                "a table made from a template takes its keys and checks from it".into(),
+                "remove `unique_keys` and `checks` from the schema",
+            ));
+        }
+
+        let client = self.signed_in(args.org.as_deref(), &args.host)?;
+        let made = table::create(client, &args.model, &args.name, template, &schema)
+            .map_err(session::explain_refused_write)?;
+        // The server does not name the columns that a template gave.
+        let columns = if template.is_some() {
+            let info = table::info(client, &made.table_id, "latest").map_err(|e| ApiError {
+                code: "columns_unknown".into(),
+                message: format!(
+                    "the table `{}` was created, but its columns could not be read: {}",
+                    made.table_id, e.message
+                ),
+                hint: Some("do not create it again; look at the table".into()),
+                class: ErrorClass::Other,
+                ..e
+            })?;
+            by_name(info.columns)
+        } else {
+            let columns = made.columns.into_iter();
+            let named = columns.map(|(id, name)| ColumnName {
+                id,
+                name: Some(name),
+            });
+            named.collect()
+        };
+        let result = Created {
+            table_id: made.table_id,
+            model_id: &args.model,
+            name: args.name.trim(),
+            columns,
+        };
+        Ok(output::emit(self.json, &result, |r| {
+            let mut text = format!("Created {} ({})", r.name, r.table_id);
+            for c in &r.columns {
+                text.push_str(&format!("\n{}  {}", c.id, c.name.as_deref().unwrap_or("")));
+            }
+            text
+        }))
+    }
+
     fn export(&mut self, args: &Export) -> Result<ExitCode, ApiError> {
         check_table_id(&args.table)?;
         let format = args
@@ -145,7 +225,7 @@ impl Session {
         }))
     }
 
-    fn import(&mut self, args: &Import) -> Result<ExitCode, ApiError> {
+    fn upload(&mut self, args: &Upload) -> Result<ExitCode, ApiError> {
         check_model_id(&args.model)?;
         let name = args
             .name
@@ -169,7 +249,7 @@ impl Session {
             column: w.column_name,
             reason: w.reason,
         });
-        let result = Imported {
+        let result = Uploaded {
             table_id: created.table_id,
             model_id: &args.model,
             name: created.name.unwrap_or(name),
@@ -177,7 +257,7 @@ impl Session {
             warnings: changed.collect(),
         };
         Ok(output::emit(self.json, &result, |r| {
-            let mut text = format!("Imported {} rows into {} ({})", r.rows, r.name, r.table_id);
+            let mut text = format!("Uploaded {} rows into {} ({})", r.rows, r.name, r.table_id);
             for w in &r.warnings {
                 text.push_str(&format!("\nChanged column {}: {}", w.column, w.reason));
             }
@@ -233,15 +313,8 @@ impl Session {
             Some(version.map_err(session::explain_rejection)?)
         };
 
-        let missing = info.columns.into_iter();
-        let missing = missing.filter(|(id, _)| !in_file.contains(id));
-        let mut not_in_file: Vec<_> = missing
-            .map(|(id, column)| Missing {
-                id,
-                name: column.name,
-            })
-            .collect();
-        not_in_file.sort_unstable_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
+        let mut not_in_file = by_name(info.columns);
+        not_in_file.retain(|c| !in_file.contains(&c.id));
         let result = Appended {
             table_id: &args.table,
             model_id: &args.model,
@@ -282,6 +355,35 @@ impl Session {
             )
         }))
     }
+}
+
+fn by_name(columns: HashMap<String, table::Column>) -> Vec<ColumnName> {
+    let columns = columns.into_iter();
+    let mut columns: Vec<_> = columns
+        .map(|(id, column)| ColumnName {
+            id,
+            name: column.name,
+        })
+        .collect();
+    columns.sort_unstable_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
+    columns
+}
+
+/// The whole file, or stdin for `-`.
+fn read_input(path: &Path) -> Result<Vec<u8>, ApiError> {
+    let read = if path == Path::new("-") {
+        let mut bytes = Vec::new();
+        io::stdin().read_to_end(&mut bytes).map(|_| bytes)
+    } else {
+        std::fs::read(path)
+    };
+    read.map_err(|e| ApiError {
+        status: None,
+        code: "unreadable_file".into(),
+        message: format!("`{}` could not be read: {e}", path.display()),
+        hint: None,
+        class: ErrorClass::Usage,
+    })
 }
 
 /// Private, and gone once it is closed.
