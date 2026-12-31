@@ -87,6 +87,14 @@ pub struct Login {
 
 #[derive(Debug, Subcommand)]
 pub enum Table {
+    /// Create a table without rows, from a schema, a template or both.
+    ///
+    /// The schema is JSON. A column has a `name` and may have a `data_type`,
+    /// `categories`, a `description` and `nullable`. The table may have
+    /// `unique_keys` and `checks`. With a template, the schema adds the table's
+    /// own columns, and keys and checks come from the template alone.
+    #[command(after_help = CREATE_EXAMPLES)]
+    Create(Create),
     /// Save a table as a CSV or Parquet file.
     #[command(
         after_help = "Examples:\n  mycorr table export tab-0199... --output sales.csv\n  mycorr table export tab-0199... --output sales.parquet --at 2\n  mycorr table export tab-0199... --output sales.parquet --column-ids"
@@ -94,9 +102,9 @@ pub enum Table {
     Export(Export),
     /// Create a table in a model from a Parquet or Arrow file.
     #[command(
-        after_help = "Examples:\n  mycorr table import sales.parquet --model mod-0199...\n  mycorr table import sales.parquet --model mod-0199... --name Sales --key region,id"
+        after_help = "Examples:\n  mycorr table upload sales.parquet --model mod-0199...\n  mycorr table upload sales.parquet --model mod-0199... --name Sales --key region,id"
     )]
-    Import(Import),
+    Upload(Upload),
     /// Add the rows of a Parquet or Arrow file to a table.
     ///
     /// The file names its columns by column id, never by name. A Parquet file
@@ -110,6 +118,34 @@ pub enum Table {
     /// Move a table to the trash, where it can be restored for 30 days.
     #[command(after_help = "Examples:\n  mycorr table delete tab-0199... --model mod-0199...")]
     Delete(Delete),
+}
+
+const CREATE_EXAMPLES: &str = r#"Examples:
+  mycorr table create Sites --model mod-0199... --schema sites.json
+  mycorr table create Sites --model mod-0199... --template tmpl-0199...
+  echo '{"columns": [{"name": "id", "data_type": "i64"}, {"name": "status", "data_type": "categorical", "categories": ["Open", "Closed"]}], "unique_keys": [{"columns": ["id"], "primary": true}]}' | mycorr table create Sites --model mod-0199... --schema -"#;
+
+#[derive(Debug, Args)]
+pub struct Create {
+    /// The table's name.
+    #[arg(value_parser = NonEmptyStringValueParser::new())]
+    pub name: String,
+    /// The id of the model to put the table in, which starts with `mod-`.
+    #[arg(long)]
+    pub model: String,
+    /// A JSON file with the table's columns, keys and checks. `-` reads stdin.
+    #[arg(long, value_name = "FILE", required_unless_present = "template")]
+    pub schema: Option<PathBuf>,
+    /// The id of a template to take columns, keys and checks from, which
+    /// starts with `tmpl-`. The table follows its latest version.
+    #[arg(long)]
+    pub template: Option<String>,
+    /// An org's id or exact name. The default org when left out.
+    #[arg(long, env = "MYCORR_ORG")]
+    pub org: Option<String>,
+    /// The Mycorr server to use with `MYCORR_TOKEN`. A saved login has its own.
+    #[arg(long, env = "MYCORR_HOST", default_value = DEFAULT_HOST)]
+    pub host: String,
 }
 
 #[derive(Debug, Args)]
@@ -140,7 +176,7 @@ pub struct Export {
 }
 
 #[derive(Debug, Args)]
-pub struct Import {
+pub struct Upload {
     /// The file to read.
     pub file: PathBuf,
     /// The id of the model to put the table in, which starts with `mod-`.

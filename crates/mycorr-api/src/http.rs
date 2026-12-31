@@ -328,6 +328,9 @@ fn wait_before_retry(status: u16, body: &str) -> Option<Duration> {
 }
 
 fn refusal(status: u16, body: &str) -> ApiError {
+    // The server says in plain text which value of a request it could not read.
+    let unread = body.strip_prefix("Json deserialize error: ");
+    let unread = unread.map(str::to_owned);
     let body: Value = serde_json::from_str(body).unwrap_or_default();
     let field = |name: &str| body[name].as_str().map(str::to_owned);
     // `/data` puts a sentence where the other doors put a code.
@@ -347,6 +350,7 @@ fn refusal(status: u16, body: &str) -> ApiError {
             .or_else(|| field("reason"))
             .or_else(|| body.as_str().map(str::to_owned))
             .or(sentence)
+            .or(unread)
             .unwrap_or_else(|| bare_message(status, &code)),
         code,
         hint: body["retry_after_secs"].as_u64().map(|s| match s / 86_400 {
@@ -517,6 +521,13 @@ mod tests {
         let e = refused(502, "<html>bad gateway</html>");
         assert_eq!((e.class, e.code.as_str()), (ErrorClass::Retry, "http_502"));
         assert!(!e.message.contains("html"), "{}", e.message);
+    }
+
+    #[test]
+    fn a_value_the_server_could_not_read_is_named() {
+        let e = refused(400, "Json deserialize error: unknown column type `int`");
+        assert_eq!(e.message, "unknown column type `int`");
+        assert_eq!(e.code, "http_400");
     }
 
     #[test]

@@ -25,13 +25,13 @@ const MAX_METADATA_BYTES: u32 = 16 * 1024 * 1024;
 const BATCH_ROWS: usize = 8192;
 
 /// A table file whose columns are known and whose rows are not read yet.
-pub struct Import {
+pub struct Upload {
     batches: Box<dyn RecordBatchReader>,
     /// The key's column names, and where each is in the file.
     key: Vec<(String, usize)>,
 }
 
-impl Import {
+impl Upload {
     /// Opens a Parquet or Arrow file.
     ///
     /// # Errors
@@ -392,9 +392,9 @@ mod tests {
 
     use super::*;
 
-    fn import(batches: Vec<RecordBatch>, key: &[(&str, usize)]) -> Import {
+    fn upload(batches: Vec<RecordBatch>, key: &[(&str, usize)]) -> Upload {
         let schema = batches[0].schema();
-        Import {
+        Upload {
             batches: Box::new(RecordBatchIterator::new(
                 batches.into_iter().map(Ok),
                 schema,
@@ -413,8 +413,8 @@ mod tests {
     fn a_key_is_all_its_columns_over_all_batches() {
         let run = |second: RecordBatch| {
             let first = sites(vec![1, 1], vec!["a", "b"]);
-            let import = import(vec![first, second], &[("region", 1), ("id", 0)]);
-            import.write_stream(Cursor::new(Vec::new()), u64::MAX)
+            let upload = upload(vec![first, second], &[("region", 1), ("id", 0)]);
+            upload.write_stream(Cursor::new(Vec::new()), u64::MAX)
         };
         assert_eq!(run(sites(vec![2], vec!["a"])), Ok(3));
         let e = run(sites(vec![1], vec!["a"])).unwrap_err();
@@ -429,7 +429,7 @@ mod tests {
         let ids: Vec<i64> = (0..40_000).collect();
         let whole = sites(ids.clone(), vec![&text; ids.len()]);
         let mut out = Cursor::new(Vec::new());
-        let rows = import(vec![whole], &[("id", 0)]).write_stream(&mut out, u64::MAX);
+        let rows = upload(vec![whole], &[("id", 0)]).write_stream(&mut out, u64::MAX);
         assert_eq!(rows, Ok(40_000));
         let sent: Vec<_> = StreamReader::try_new(&out.get_ref()[..], None)
             .unwrap()
@@ -455,7 +455,7 @@ mod tests {
         texts.extend(vec![long.as_str(); 80]);
         let ids: Vec<i64> = (0..texts.len() as i64).collect();
         let mut out = Cursor::new(Vec::new());
-        let rows = import(vec![sites(ids, texts)], &[]).write_stream(&mut out, u64::MAX);
+        let rows = upload(vec![sites(ids, texts)], &[]).write_stream(&mut out, u64::MAX);
         assert_eq!(rows, Ok(100_080));
         let mut sent = 0;
         // As the server reads it: a marker, a length, a header, then a body.
@@ -481,7 +481,7 @@ mod tests {
         let texts: ArrayRef = Arc::new(StringViewArray::from(vec![text.as_str(); 40_000]));
         let whole = RecordBatch::try_from_iter([("text", texts)]).unwrap();
         let mut out = Cursor::new(Vec::new());
-        let rows = import(vec![whole], &[]).write_stream(&mut out, u64::MAX);
+        let rows = upload(vec![whole], &[]).write_stream(&mut out, u64::MAX);
         assert_eq!(rows, Ok(40_000));
         assert!(out.get_ref().len() < 50_000_000, "{}", out.get_ref().len());
     }
@@ -515,7 +515,7 @@ mod tests {
                 Ok(0)
             }
         }
-        let e = import(vec![sites(vec![1], vec!["a"])], &[])
+        let e = upload(vec![sites(vec![1], vec!["a"])], &[])
             .write_stream(Full, u64::MAX)
             .unwrap_err();
         assert_eq!(e.code, "write_failed");

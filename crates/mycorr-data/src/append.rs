@@ -15,7 +15,7 @@ use mycorr_api::error::{ApiError, ErrorClass};
 use mycorr_api::table::{Column, TableInfo};
 use sha2::{Digest, Sha256};
 
-use crate::import::{open, refused, unreadable, unwritten, write_stream};
+use crate::upload::{open, refused, unreadable, unwritten, write_stream};
 
 /// A table file whose columns are known and whose rows are not read yet.
 pub struct Append(Box<dyn RecordBatchReader>);
