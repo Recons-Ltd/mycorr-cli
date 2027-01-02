@@ -41,7 +41,11 @@ impl Client {
         Self::with_timeout(host, cli_version, TIMEOUT)
     }
 
-    fn with_timeout(host: &str, cli_version: &str, timeout: Duration) -> Result<Self, ApiError> {
+    pub(crate) fn with_timeout(
+        host: &str,
+        cli_version: &str,
+        timeout: Duration,
+    ) -> Result<Self, ApiError> {
         let host = Url::parse(host)
             .ok()
             .filter(is_private)
@@ -137,13 +141,27 @@ impl Client {
         url: &str,
         body: &impl Serialize,
     ) -> Result<T, ApiError> {
+        self.post_json_within(url, body, None)
+    }
+
+    /// [`Self::post_json`] for an answer that may take `wait`, not the usual time.
+    pub(crate) fn post_json_within<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        body: &impl Serialize,
+        wait: Option<Duration>,
+    ) -> Result<T, ApiError> {
         let url = self.url(url)?;
         // `send_json` would indent it, and the server counts every byte.
         let body = serde_json::to_vec(body).expect("a request body always serializes");
         self.send(|| {
-            self.post(&url)
-                .content_type("application/json")
-                .send(&body[..])
+            let mut request = self.post(&url).content_type("application/json").config();
+            if let Some(wait) = wait {
+                request = request
+                    .timeout_global(Some(wait))
+                    .timeout_connect(Some(TIMEOUT));
+            }
+            request.build().send(&body[..])
         })
     }
 

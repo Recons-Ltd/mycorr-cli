@@ -115,6 +115,15 @@ pub enum Table {
         after_help = "Examples:\n  mycorr table append tab-0199... sales.parquet --model mod-0199... --dry-run\n  mycorr table append tab-0199... sales.parquet --model mod-0199..."
     )]
     Append(Append),
+    /// Update a table to the latest version of its template.
+    ///
+    /// An update can add, rename, retype and remove columns. It cannot be
+    /// undone. One that would delete values stops and says which, unless
+    /// `--allow-data-loss` is given. A table that is up to date stays as it is.
+    #[command(
+        after_help = "Examples:\n  mycorr table update-template tab-0199... --model mod-0199... --dry-run\n  mycorr table update-template tab-0199... --model mod-0199..."
+    )]
+    UpdateTemplate(UpdateTemplate),
     /// Move a table to the trash, where it can be restored for 30 days.
     #[command(after_help = "Examples:\n  mycorr table delete tab-0199... --model mod-0199...")]
     Delete(Delete),
@@ -213,6 +222,27 @@ pub struct Append {
     /// once, however often the same file is sent with it within 24 hours.
     #[arg(long)]
     pub load_id: Option<String>,
+    /// An org's id or exact name. The default org when left out.
+    #[arg(long, env = "MYCORR_ORG")]
+    pub org: Option<String>,
+    /// The Mycorr server to use with `MYCORR_TOKEN`. A saved login has its own.
+    #[arg(long, env = "MYCORR_HOST", default_value = DEFAULT_HOST)]
+    pub host: String,
+}
+
+#[derive(Debug, Args)]
+pub struct UpdateTemplate {
+    /// The table's id, which starts with `tab-`.
+    pub table: String,
+    /// The id of the model the table is in, which starts with `mod-`.
+    #[arg(long)]
+    pub model: String,
+    /// Show what the update changes, without changing anything.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Update even if that deletes a column with its values or empties cells.
+    #[arg(long)]
+    pub allow_data_loss: bool,
     /// An org's id or exact name. The default org when left out.
     #[arg(long, env = "MYCORR_ORG")]
     pub org: Option<String>,
