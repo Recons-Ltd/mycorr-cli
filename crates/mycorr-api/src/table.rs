@@ -186,7 +186,14 @@ pub fn create(
             &format!("/server/api/model/{model}/write"),
             &json!({ "create": true, "name": name, "operations": operations }),
         )
-        .map_err(maybe_created)?;
+        .map_err(|e| match e.status {
+            // The server checks what `Schema::parse` leaves to it, such as a column's type.
+            Some(400) => ApiError {
+                class: ErrorClass::Usage,
+                ..e
+            },
+            _ => maybe_created(e),
+        })?;
     let columns = schema.names().enumerate().map(|(i, name)| {
         let id = written.refs.remove(&schema::alias(i));
         id.map(|id| (id, name.to_owned())).ok_or_else(|| ApiError {
