@@ -178,14 +178,23 @@ fn a_table_whose_columns_cannot_be_read_is_still_named() {
 }
 
 #[test]
-fn the_servers_reason_is_the_message() {
+fn a_schema_the_server_refuses_exits_2_with_its_reason() {
     let reason = "op 1: `categories` only apply to a categorical column";
     let refusal = json!({"error": "bad_request", "reason": reason}).to_string();
-    let server = TestServer::start(move |_| Response::new(400, refusal.clone()));
-    let args = ["Sites", "--model", MODEL, "--schema", "-"];
-    let e = error(&create(&server, &args, SCHEMA));
-    assert_eq!(
-        (&e["code"], &e["message"]),
-        (&json!("bad_request"), &json!(reason))
-    );
+    let unread = "unknown column type `int65`";
+    for (body, code, message) in [
+        (refusal, "bad_request", reason),
+        (
+            format!("Json deserialize error: {unread}"),
+            "http_400",
+            unread,
+        ),
+    ] {
+        let server = TestServer::start(move |_| Response::new(400, body.clone()));
+        let args = ["Sites", "--model", MODEL, "--schema", "-"];
+        let out = create(&server, &args, SCHEMA);
+        let e = error(&out);
+        assert_eq!((&e["code"], &e["message"]), (&json!(code), &json!(message)));
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+    }
 }
